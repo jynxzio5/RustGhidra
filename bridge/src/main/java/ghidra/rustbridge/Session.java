@@ -1,0 +1,1033 @@
+/*
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ * 
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ * 
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package ghidra.rustbridge;
+
+import java.io.File;
+import java.util.*;
+import java.util.function.BiConsumer;
+
+import com.google.gson.*;
+
+import ghidra.app.cmd.comments.SetCommentCmd;
+import ghidra.app.cmd.function.SetFunctionNameCmd;
+import ghidra.app.cmd.label.AddLabelCmd;
+import ghidra.app.cmd.label.RenameLabelCmd;
+import ghidra.app.decompiler.*;
+import ghidra.app.decompiler.component.DecompilerUtils;
+import ghidra.app.plugin.core.analysis.AutoAnalysisManager;
+import ghidra.app.util.importer.ProgramLoader;
+import ghidra.app.util.opinion.*;
+import ghidra.framework.Application;
+import ghidra.framework.cmd.Command;
+import ghidra.framework.model.*;
+import ghidra.framework.options.OptionType;
+import ghidra.framework.options.Options;
+import ghidra.framework.project.DefaultProjectManager;
+import ghidra.program.model.address.Address;
+import ghidra.program.model.data.StringDataInstance;
+import ghidra.program.model.lang.LanguageCompilerSpecPair;
+import ghidra.program.model.listing.*;
+import ghidra.program.model.mem.*;
+import ghidra.program.model.pcode.*;
+import ghidra.program.model.symbol.*;
+import ghidra.program.util.DefinedStringIterator;
+import ghidra.program.util.GhidraProgramUtilities;
+import ghidra.rustbridge.BridgeServer.*;
+import ghidra.util.task.TaskMonitor;
+
+/**
+ * The open project and program, and every operation the front end can ask for.
+ */
+class Session {
+
+	private static final int MAX_ROWS_PER_REQUEST = 2000;
+	private static final int MAX_BYTES_PER_REQUEST = 1 << 16;
+	private static final int MAX_BYTES_PER_ROW = 8;
+	private static final int DEFAULT_LIMIT = 200_000;
+	private static final int DECOMPILE_TIMEOUT_SECONDS = 60;
+
+	/** The stock manager hides its constructor. */
+	private static class BridgeProjectManager extends DefaultProjectManager {
+	}
+
+	private final BiConsumer<String, JsonElement> events;
+	private final ProjectManager projectManager = new BridgeProjectManager();
+
+	private volatile Project project;
+	private volatile Program program;
+	private volatile boolean analyzing;
+
+	// Used only on the query lane.
+	private ListingIndex index;
+	private Program indexProgram;
+	private long generation;
+
+	// Used only on the decompile lane.
+	private DecompInterface decompiler;
+	private Program decompilerProgram;
+	private long decompilerModification;
+	private DecompileResults lastResults;
+
+	Session(BiConsumer<String, JsonElement> events) {
+		this.events = events;
+	}
+
+	Map<String, Route> routes() {
+		Map<String, Route> r = new HashMap<>();
+		r.put("engine.info", query((p, m) -> engineInfo()));
+		r.put("project.create", job((p, m) -> createProject(p)));
+		r.put("project.open", job((p, m) -> openProject(p)));
+		r.put("project.close", job(this::closeProject));
+		r.put("project.files", query((p, m) -> projectFiles()));
+		r.put("import.probe", job(this::probe));
+		r.put("import.run", job(this::importFile));
+		r.put("program.open", job(this::openProgram));
+		r.put("program.close", job(this::closeProgram));
+		r.put("program.save", job(this::saveProgram));
+		r.put("program.info", query((p, m) -> programInfo()));
+		r.put("analysis.options", query((p, m) -> analysisOptions()));
+		r.put("analysis.run", job(this::analyze));
+		r.put("listing.open", query((p, m) -> openListing()));
+		r.put("listing.rows", query((p, m) -> listingRows(p)));
+		r.put("listing.locate", query((p, m) -> locate(p)));
+		r.put("listing.at", query((p, m) -> rowsAt(p)));
+		r.put("goto", query((p, m) -> resolve(p)));
+		r.put("function.at", query((p, m) -> functionAt(p)));
+		r.put("functions", query((p, m) -> functions(p)));
+		r.put("symbols", query((p, m) -> symbols(p)));
+		r.put("strings", query((p, m) -> strings(p)));
+		r.put("xrefs", query((p, m) -> xrefs(p)));
+		r.put("bytes", query((p, m) -> bytes(p)));
+		r.put("decompile", new Route(Lane.DECOMPILE, (p, m) -> decompile(p)));
+		r.put("rename.variable", new Route(Lane.DECOMPILE, (p, m) -> renameVariable(p)));
+		r.put("rename.symbol", query((p, m) -> renameSymbol(p)));
+		r.put("comment.set", query((p, m) -> setComment(p)));
+		r.put("edit.undo", query((p, m) -> undoOrRedo(true)));
+		r.put("edit.redo", query((p, m) -> undoOrRedo(false)));
+		return r;
+	}
+
+	private static Route query(Handler handler) {
+		return new Route(Lane.QUERY, handler);
+	}
+
+	private static Route job(Handler handler) {
+		return new Route(Lane.JOB, handler);
+	}
+
+	JsonElement engineInfo() {
+		JsonObject o = new JsonObject();
+		o.addProperty("version", Application.getApplicationVersion());
+		o.addProperty("java", System.getProperty("java.version"));
+		o.addProperty("protocol", 1);
+		return o;
+	}
+
+	//==============================================================================================
+	// Projects and program files
+	//==============================================================================================
+
+	private ProjectLocator locator(JsonObject p) throws BridgeException {
+		File directory = new File(string(p, "directory"));
+		if (!directory.isDirectory()) {
+			throw new BridgeException("not_found", "No such folder: " + directory);
+		}
+		return new ProjectLocator(directory.getAbsolutePath(), string(p, "name"));
+	}
+
+	private JsonElement createProject(JsonObject p) throws Exception {
+		requireNoProject();
+		ProjectLocator locator = locator(p);
+		if (locator.getMarkerFile().exists() || locator.getProjectDir().exists()) {
+			throw new BridgeException("exists",
+				"A project named \"" + locator.getName() + "\" already exists there");
+		}
+		project = projectManager.createProject(locator, null, false);
+		return projectFiles();
+	}
+
+	private JsonElement openProject(JsonObject p) throws Exception {
+		requireNoProject();
+		project = projectManager.openProject(locator(p), false, false);
+		return projectFiles();
+	}
+
+	private void requireNoProject() throws BridgeException {
+		if (project != null) {
+			throw new BridgeException("project_open", "Close the current project first");
+		}
+	}
+
+	private Project requireProject() throws BridgeException {
+		Project current = project;
+		if (current == null) {
+			throw new BridgeException("no_project", "No project is open");
+		}
+		return current;
+	}
+
+	private JsonElement closeProject(JsonObject p, TaskMonitor monitor) throws Exception {
+		closeProgram(p, monitor);
+		if (project != null) {
+			project.close();
+			project = null;
+		}
+		return JsonNull.INSTANCE;
+	}
+
+	private JsonElement projectFiles() throws BridgeException {
+		Project current = requireProject();
+		JsonArray files = new JsonArray();
+		collect(current.getProjectData().getRootFolder(), files);
+		JsonObject o = new JsonObject();
+		o.addProperty("name", current.getName());
+		o.addProperty("directory", current.getProjectLocator().getLocation());
+		o.add("files", files);
+		return o;
+	}
+
+	private static void collect(DomainFolder folder, JsonArray files) {
+		for (DomainFile file : folder.getFiles()) {
+			JsonObject o = new JsonObject();
+			o.addProperty("path", file.getPathname());
+			o.addProperty("name", file.getName());
+			o.addProperty("type", file.getContentType());
+			o.addProperty("program", Program.class.isAssignableFrom(file.getDomainObjectClass()));
+			o.addProperty("modified", file.getLastModifiedTime());
+			files.add(o);
+		}
+		for (DomainFolder child : folder.getFolders()) {
+			collect(child, files);
+		}
+	}
+
+	private static File existingFile(JsonObject p) throws BridgeException {
+		File file = new File(string(p, "file"));
+		if (!file.isFile()) {
+			throw new BridgeException("not_found", "No such file: " + file);
+		}
+		return file;
+	}
+
+	/** Lists the ways a file could be loaded, for the import dialog. */
+	private JsonElement probe(JsonObject p, TaskMonitor monitor) throws Exception {
+		File file = existingFile(p);
+		JsonArray specs = new JsonArray();
+		try (var provider = new ghidra.app.util.bin.FileByteProvider(file, null,
+			java.nio.file.AccessMode.READ)) {
+			LoaderMap loaders = LoaderService.getAllSupportedLoadSpecs(provider, monitor);
+			for (Map.Entry<Loader, Collection<LoadSpec>> entry : loaders.entrySet()) {
+				for (LoadSpec spec : entry.getValue()) {
+					JsonObject o = new JsonObject();
+					o.addProperty("loader", entry.getKey().getName());
+					o.addProperty("loader_class", entry.getKey().getClass().getSimpleName());
+					LanguageCompilerSpecPair pair = spec.getLanguageCompilerSpec();
+					if (pair != null) {
+						o.addProperty("language", pair.languageID.getIdAsString());
+						o.addProperty("compiler", pair.compilerSpecID.getIdAsString());
+					}
+					o.addProperty("preferred", spec.isPreferred());
+					specs.add(o);
+				}
+			}
+		}
+		return specs;
+	}
+
+	private JsonElement importFile(JsonObject p, TaskMonitor monitor) throws Exception {
+		File file = existingFile(p);
+		ProgramLoader.Builder builder = ProgramLoader.builder()
+				.source(file)
+				.project(requireProject())
+				.projectFolderPath("/")
+				.monitor(monitor);
+		if (has(p, "loader_class")) {
+			builder.loaders(string(p, "loader_class"));
+		}
+		if (has(p, "language")) {
+			builder.language(string(p, "language"));
+		}
+		if (has(p, "compiler")) {
+			builder.compiler(string(p, "compiler"));
+		}
+		try (LoadResults<Program> results = builder.load()) {
+			results.save(monitor);
+			JsonObject o = new JsonObject();
+			o.addProperty("path", results.getPrimary().getSavedDomainFile().getPathname());
+			o.addProperty("count", results.size());
+			return o;
+		}
+	}
+
+	private JsonElement openProgram(JsonObject p, TaskMonitor monitor) throws Exception {
+		String path = string(p, "path");
+		DomainFile file = requireProject().getProjectData().getFile(path);
+		if (file == null) {
+			throw new BridgeException("not_found", "No such file in the project: " + path);
+		}
+		if (!Program.class.isAssignableFrom(file.getDomainObjectClass())) {
+			throw new BridgeException("not_a_program", path + " is not a program");
+		}
+		closeProgram(p, monitor);
+		program = (Program) file.getDomainObject(this, true, false, monitor);
+		return programInfo();
+	}
+
+	private JsonElement closeProgram(JsonObject p, TaskMonitor monitor) throws Exception {
+		Program current = program;
+		if (current == null) {
+			return JsonNull.INSTANCE;
+		}
+		if (current.isChanged()) {
+			// Never drop edits without being told to.
+			if (!has(p, "save")) {
+				throw new BridgeException("unsaved",
+					current.getDomainFile().getName() + " has unsaved changes");
+			}
+			if (p.get("save").getAsBoolean()) {
+				saveProgram(p, monitor);
+			}
+		}
+		program = null;
+		current.release(this);
+		return JsonNull.INSTANCE;
+	}
+
+	private JsonElement saveProgram(JsonObject p, TaskMonitor monitor) throws Exception {
+		Program current = requireProgram();
+		if (current.isChanged()) {
+			current.getDomainFile().save(monitor);
+		}
+		return editState(current);
+	}
+
+	void dispose() {
+		Program current = program;
+		program = null;
+		if (current != null) {
+			if (current.isChanged()) {
+				ghidra.util.Msg.warn(this, "Front end left with unsaved changes; not saving them");
+			}
+			current.release(this);
+		}
+		if (project != null) {
+			project.close();
+			project = null;
+		}
+	}
+
+	//==============================================================================================
+	// Program
+	//==============================================================================================
+
+	private Program requireProgram() throws BridgeException {
+		Program current = program;
+		if (current == null) {
+			throw new BridgeException("no_program", "No program is open");
+		}
+		return current;
+	}
+
+	private JsonElement programInfo() throws BridgeException {
+		Program current = requireProgram();
+		JsonObject o = new JsonObject();
+		o.addProperty("name", current.getName());
+		o.addProperty("path", current.getDomainFile().getPathname());
+		o.addProperty("format", current.getExecutableFormat());
+		o.addProperty("executable_path", current.getExecutablePath());
+		o.addProperty("sha256", current.getExecutableSHA256());
+		o.addProperty("language", current.getLanguageID().getIdAsString());
+		o.addProperty("compiler", current.getCompilerSpec().getCompilerSpecID().getIdAsString());
+		o.addProperty("image_base", current.getImageBase().toString());
+		o.addProperty("analyzed", GhidraProgramUtilities.isAnalyzed(current));
+		o.addProperty("functions", current.getFunctionManager().getFunctionCount());
+		o.addProperty("symbols", current.getSymbolTable().getNumSymbols());
+		o.addProperty("entry", entryPoint(current));
+		JsonArray blocks = new JsonArray();
+		for (MemoryBlock block : current.getMemory().getBlocks()) {
+			JsonObject b = new JsonObject();
+			b.addProperty("name", block.getName());
+			b.addProperty("start", block.getStart().toString());
+			b.addProperty("end", block.getEnd().toString());
+			b.addProperty("size", block.getSize());
+			b.addProperty("read", block.isRead());
+			b.addProperty("write", block.isWrite());
+			b.addProperty("execute", block.isExecute());
+			b.addProperty("initialized", block.isInitialized());
+			blocks.add(b);
+		}
+		o.add("blocks", blocks);
+		o.add("edit", editState(current));
+		return o;
+	}
+
+	private static String entryPoint(Program program) {
+		Address first = null;
+		var entries = program.getSymbolTable().getExternalEntryPointIterator();
+		while (entries.hasNext()) {
+			Address entry = entries.next();
+			Symbol symbol = program.getSymbolTable().getPrimarySymbol(entry);
+			if (symbol != null && List.of("entry", "_start", "main").contains(symbol.getName())) {
+				return entry.toString();
+			}
+			if (first == null) {
+				first = entry;
+			}
+		}
+		return first == null ? null : first.toString();
+	}
+
+	private static JsonObject editState(Program program) {
+		JsonObject o = new JsonObject();
+		o.addProperty("changed", program.isChanged());
+		o.addProperty("can_undo", program.canUndo());
+		o.addProperty("can_redo", program.canRedo());
+		o.addProperty("undo_name", program.getUndoName());
+		o.addProperty("redo_name", program.getRedoName());
+		return o;
+	}
+
+	private JsonElement analysisOptions() throws BridgeException {
+		Program current = requireProgram();
+		if (!analyzing) {
+			int transaction = current.startTransaction("Analysis Options");
+			try {
+				AutoAnalysisManager.getAnalysisManager(current).initializeOptions();
+			}
+			finally {
+				current.endTransaction(transaction, true);
+			}
+		}
+		Options options = current.getOptions(Program.ANALYSIS_PROPERTIES);
+		JsonArray result = new JsonArray();
+		List<String> names = new ArrayList<>(options.getOptionNames());
+		Collections.sort(names);
+		for (String name : names) {
+			// Top-level switches turn analyzers on and off; dotted names are their settings.
+			if (name.contains(".") || options.getType(name) != OptionType.BOOLEAN_TYPE) {
+				continue;
+			}
+			JsonObject o = new JsonObject();
+			o.addProperty("name", name);
+			o.addProperty("enabled", options.getBoolean(name, false));
+			o.addProperty("description", options.getDescription(name));
+			result.add(o);
+		}
+		return result;
+	}
+
+	private JsonElement analyze(JsonObject p, TaskMonitor monitor) throws Exception {
+		Program current = requireProgram();
+		AutoAnalysisManager manager = AutoAnalysisManager.getAnalysisManager(current);
+		analyzing = true;
+		boolean cancelled;
+		int transaction = current.startTransaction("Analysis");
+		try {
+			manager.initializeOptions();
+			if (has(p, "options")) {
+				Options options = current.getOptions(Program.ANALYSIS_PROPERTIES);
+				for (Map.Entry<String, JsonElement> e : p.getAsJsonObject("options").entrySet()) {
+					options.setBoolean(e.getKey(), e.getValue().getAsBoolean());
+				}
+				manager.initializeOptions();
+			}
+			manager.reAnalyzeAll(null);
+			manager.startAnalysis(monitor);
+			cancelled = monitor.isCancelled();
+			if (!cancelled) {
+				GhidraProgramUtilities.markProgramAnalyzed(current);
+			}
+		}
+		finally {
+			current.endTransaction(transaction, true);
+			analyzing = false;
+		}
+		changed(current);
+		JsonObject o = new JsonObject();
+		o.addProperty("cancelled", cancelled);
+		o.addProperty("log", manager.getMessageLog().toString());
+		return o;
+	}
+
+	private void changed(Program current) {
+		events.accept("program.changed", editState(current));
+	}
+
+	//==============================================================================================
+	// Listing
+	//==============================================================================================
+
+	private JsonElement openListing() throws BridgeException {
+		Program current = requireProgram();
+		index = new ListingIndex(current);
+		indexProgram = current;
+		generation++;
+		JsonObject o = new JsonObject();
+		o.addProperty("generation", generation);
+		o.addProperty("total", index.size());
+		return o;
+	}
+
+	private ListingIndex requireIndex() throws BridgeException {
+		if (index == null || indexProgram != requireProgram()) {
+			throw new BridgeException("stale", "The listing has to be reopened");
+		}
+		return index;
+	}
+
+	private JsonElement listingRows(JsonObject p) throws BridgeException {
+		ListingIndex current = requireIndex();
+		if (p.get("generation").getAsLong() != generation) {
+			throw new BridgeException("stale", "The listing has changed");
+		}
+		int start = Math.max(0, p.get("start").getAsInt());
+		int count = Math.min(MAX_ROWS_PER_REQUEST, p.get("count").getAsInt());
+		int end = Math.min(current.size(), start + count);
+		JsonArray rows = new JsonArray();
+		for (int row = start; row < end; row++) {
+			rows.add(renderRow(indexProgram, current, row));
+		}
+		JsonObject o = new JsonObject();
+		o.addProperty("generation", generation);
+		o.addProperty("start", start);
+		o.add("rows", rows);
+		return o;
+	}
+
+	private static JsonObject renderRow(Program program, ListingIndex index, int row) {
+		Address address = index.address(row);
+		Listing listing = program.getListing();
+		JsonObject o = new JsonObject();
+		o.addProperty("address", address.toString());
+		o.addProperty("kind", index.kind(row).name().toLowerCase(Locale.ROOT));
+		o.addProperty("length", index.length(row));
+		switch (index.kind(row)) {
+			case BLOCK -> {
+				MemoryBlock block = program.getMemory().getBlock(address);
+				o.addProperty("text", block == null ? "" : block.getName());
+				o.addProperty("detail", block == null ? ""
+						: block.getStart() + " - " + block.getEnd() + "  " +
+							(block.isRead() ? "r" : "-") + (block.isWrite() ? "w" : "-") +
+							(block.isExecute() ? "x" : "-"));
+			}
+			case FUNCTION -> {
+				Function function = program.getFunctionManager().getFunctionAt(address);
+				o.addProperty("text", function == null ? "" : function.getName(true));
+				o.addProperty("detail",
+					function == null ? "" : function.getPrototypeString(false, true));
+				o.addProperty("xrefs", program.getReferenceManager().getReferenceCountTo(address));
+			}
+			case PRE_COMMENT -> o.addProperty("text", listing.getComment(CommentType.PRE, address));
+			case LABEL -> {
+				Symbol symbol = program.getSymbolTable().getPrimarySymbol(address);
+				o.addProperty("text", symbol == null ? "" : symbol.getName(true));
+				o.addProperty("xrefs", program.getReferenceManager().getReferenceCountTo(address));
+			}
+			case UNIT -> renderUnit(program, address, o);
+			case UNDEFINED -> {
+				o.addProperty("bytes",
+					hex(program, address, (int) Math.min(index.length(row),
+						ListingIndex.UNDEFINED_BYTES_PER_ROW)));
+				o.addProperty("comment", listing.getComment(CommentType.EOL, address));
+			}
+		}
+		return o;
+	}
+
+	private static void renderUnit(Program program, Address address, JsonObject o) {
+		CodeUnit unit = program.getListing().getCodeUnitAt(address);
+		if (unit == null) {
+			// Analysis can replace a unit between indexing and drawing.
+			o.addProperty("mnemonic", "");
+			return;
+		}
+		o.addProperty("bytes", hex(program, address, Math.min(unit.getLength(), MAX_BYTES_PER_ROW)));
+		o.addProperty("comment", unit.getComment(CommentType.EOL));
+		JsonArray operands = new JsonArray();
+		if (unit instanceof Data data) {
+			o.addProperty("code", false);
+			o.addProperty("mnemonic", data.getMnemonicString());
+			Reference reference = data.getPrimaryReference(0);
+			operands.add(operand(program,
+				CodeUnitFormat.DEFAULT.getDataValueRepresentationString(data), reference));
+		}
+		else {
+			o.addProperty("code", true);
+			o.addProperty("mnemonic", CodeUnitFormat.DEFAULT.getMnemonicRepresentation(unit));
+			for (int i = 0; i < unit.getNumOperands(); i++) {
+				operands.add(operand(program,
+					CodeUnitFormat.DEFAULT.getOperandRepresentationString(unit, i),
+					unit.getPrimaryReference(i)));
+			}
+		}
+		o.add("operands", operands);
+	}
+
+	private static JsonObject operand(Program program, String text, Reference reference) {
+		JsonObject o = new JsonObject();
+		o.addProperty("text", text);
+		if (reference != null) {
+			Address target = reference.getToAddress();
+			if (target.isMemoryAddress() && program.getMemory().contains(target)) {
+				o.addProperty("target", target.toString());
+			}
+		}
+		return o;
+	}
+
+	private static String hex(Program program, Address address, int length) {
+		byte[] buffer = new byte[length];
+		int read;
+		try {
+			read = program.getMemory().getBytes(address, buffer);
+		}
+		catch (MemoryAccessException e) {
+			return "";
+		}
+		return HexFormat.of().formatHex(buffer, 0, read);
+	}
+
+	/** Every row that belongs to one address, for dialogs that edit what is there. */
+	private JsonElement rowsAt(JsonObject p) throws BridgeException {
+		ListingIndex current = requireIndex();
+		Address address = address(indexProgram, string(p, "address"));
+		int start = current.locate(address);
+		JsonArray rows = new JsonArray();
+		for (int row = start; row >= 0 && row < current.size() &&
+			current.address(row).equals(address); row++) {
+			rows.add(renderRow(indexProgram, current, row));
+		}
+		JsonObject o = new JsonObject();
+		o.addProperty("generation", generation);
+		o.addProperty("start", Math.max(start, 0));
+		o.add("rows", rows);
+		return o;
+	}
+
+	private JsonElement locate(JsonObject p) throws BridgeException {
+		return locateAddress(address(requireProgram(), string(p, "address")));
+	}
+
+	private JsonElement locateAddress(Address address) throws BridgeException {
+		int row = requireIndex().locate(address);
+		JsonObject o = new JsonObject();
+		o.addProperty("address", address.toString());
+		o.addProperty("row", row < 0 ? null : row);
+		return o;
+	}
+
+	private static Address address(Program program, String text) throws BridgeException {
+		Address address = program.getAddressFactory().getAddress(text);
+		if (address == null) {
+			throw new BridgeException("bad_address", "Not an address: " + text);
+		}
+		return address;
+	}
+
+	/** Finds what someone typed in the Go To box: a symbol name first, then an address. */
+	private JsonElement resolve(JsonObject p) throws BridgeException {
+		Program current = requireProgram();
+		String text = string(p, "text").trim();
+		SymbolIterator symbols = current.getSymbolTable().getSymbols(text);
+		while (symbols.hasNext()) {
+			Address address = symbols.next().getAddress();
+			if (address.isMemoryAddress()) {
+				return locateAddress(address);
+			}
+		}
+		Address address = current.getAddressFactory().getAddress(text);
+		if (address == null || !current.getMemory().contains(address)) {
+			throw new BridgeException("not_found", "No symbol or address matches \"" + text + "\"");
+		}
+		return locateAddress(address);
+	}
+
+	//==============================================================================================
+	// Tables
+	//==============================================================================================
+
+	/** Collects rows up to a limit and always says whether anything was left out. */
+	private static class Rows {
+		private final JsonArray rows = new JsonArray();
+		private final int limit;
+		private boolean truncated;
+
+		Rows(JsonObject p) {
+			limit = has(p, "limit") ? p.get("limit").getAsInt() : DEFAULT_LIMIT;
+		}
+
+		boolean add(JsonObject row) {
+			if (rows.size() >= limit) {
+				truncated = true;
+				return false;
+			}
+			rows.add(row);
+			return true;
+		}
+
+		JsonObject toJson() {
+			JsonObject o = new JsonObject();
+			o.add("rows", rows);
+			o.addProperty("truncated", truncated);
+			return o;
+		}
+	}
+
+	/** Lets the front end tell whether a move stays inside the function it already shows. */
+	private JsonElement functionAt(JsonObject p) throws BridgeException {
+		Program current = requireProgram();
+		Address address = address(current, string(p, "address"));
+		Function function = current.getFunctionManager().getFunctionContaining(address);
+		return function == null ? JsonNull.INSTANCE
+				: new JsonPrimitive(function.getEntryPoint().toString());
+	}
+
+	private JsonElement functions(JsonObject p) throws BridgeException {
+		Rows rows = new Rows(p);
+		for (Function function : requireProgram().getFunctionManager().getFunctions(true)) {
+			JsonObject o = new JsonObject();
+			o.addProperty("address", function.getEntryPoint().toString());
+			o.addProperty("name", function.getName(true));
+			o.addProperty("signature", function.getPrototypeString(false, false));
+			o.addProperty("size", function.getBody().getNumAddresses());
+			o.addProperty("thunk", function.isThunk());
+			if (!rows.add(o)) {
+				break;
+			}
+		}
+		return rows.toJson();
+	}
+
+	private JsonElement symbols(JsonObject p) throws BridgeException {
+		Program current = requireProgram();
+		Rows rows = new Rows(p);
+		SymbolIterator symbols = current.getSymbolTable().getAllSymbols(false);
+		while (symbols.hasNext()) {
+			Symbol symbol = symbols.next();
+			SymbolType type = symbol.getSymbolType();
+			if (type == SymbolType.PARAMETER || type == SymbolType.LOCAL_VAR) {
+				continue;
+			}
+			JsonObject o = new JsonObject();
+			o.addProperty("name", symbol.getName());
+			o.addProperty("namespace", symbol.getParentNamespace().getName(true));
+			o.addProperty("address", symbol.getAddress().toString());
+			o.addProperty("type", type.toString());
+			o.addProperty("source", symbol.getSource().toString());
+			o.addProperty("external", symbol.isExternal());
+			o.addProperty("exported", symbol.isExternalEntryPoint());
+			if (!rows.add(o)) {
+				break;
+			}
+		}
+		return rows.toJson();
+	}
+
+	private JsonElement strings(JsonObject p) throws BridgeException {
+		Rows rows = new Rows(p);
+		for (Data data : DefinedStringIterator.forProgram(requireProgram())) {
+			StringDataInstance string = StringDataInstance.getStringDataInstance(data);
+			JsonObject o = new JsonObject();
+			o.addProperty("address", data.getMinAddress().toString());
+			o.addProperty("value", string.getStringValue());
+			o.addProperty("type", data.getDataType().getName());
+			o.addProperty("length", data.getLength());
+			if (!rows.add(o)) {
+				break;
+			}
+		}
+		return rows.toJson();
+	}
+
+	private JsonElement xrefs(JsonObject p) throws BridgeException {
+		Program current = requireProgram();
+		Address address = address(current, string(p, "address"));
+		Rows rows = new Rows(p);
+		for (Reference reference : current.getReferenceManager().getReferencesTo(address)) {
+			Address from = reference.getFromAddress();
+			Function function = current.getFunctionManager().getFunctionContaining(from);
+			CodeUnit unit = current.getListing().getCodeUnitContaining(from);
+			JsonObject o = new JsonObject();
+			o.addProperty("from", from.toString());
+			o.addProperty("type", reference.getReferenceType().getName());
+			o.addProperty("function", function == null ? null : function.getName(true));
+			o.addProperty("text", unit == null ? null
+					: CodeUnitFormat.DEFAULT.getRepresentationString(unit));
+			if (!rows.add(o)) {
+				break;
+			}
+		}
+		return rows.toJson();
+	}
+
+	/** Reads memory one byte at a time across gaps; unreadable bytes come back as null. */
+	private JsonElement bytes(JsonObject p) throws BridgeException {
+		Program current = requireProgram();
+		Address start = address(current, string(p, "address"));
+		int length = Math.min(MAX_BYTES_PER_REQUEST, p.get("length").getAsInt());
+		MemoryBlock block = current.getMemory().getBlock(start);
+		if (block == null) {
+			throw new BridgeException("not_found", "No memory at " + start);
+		}
+		length = (int) Math.min(length, block.getEnd().subtract(start) + 1);
+		JsonObject o = new JsonObject();
+		o.addProperty("address", start.toString());
+		o.addProperty("length", length);
+		o.addProperty("bytes", block.isInitialized() ? hex(current, start, length) : null);
+		return o;
+	}
+
+	//==============================================================================================
+	// Decompiler
+	//==============================================================================================
+
+	private DecompInterface decompilerFor(Program current) throws BridgeException {
+		if (decompiler != null && decompilerProgram != current) {
+			decompiler.dispose();
+			decompiler = null;
+			lastResults = null;
+		}
+		if (decompiler == null) {
+			DecompInterface created = new DecompInterface();
+			created.setOptions(new DecompileOptions());
+			created.toggleCCode(true);
+			created.toggleSyntaxTree(true);
+			created.setSimplificationStyle("decompile");
+			if (!created.openProgram(current)) {
+				String message = created.getLastMessage();
+				created.dispose();
+				throw new BridgeException("decompiler", "Decompiler did not start: " + message);
+			}
+			decompiler = created;
+			decompilerProgram = current;
+			decompilerModification = current.getModificationNumber();
+		}
+		else if (decompilerModification != current.getModificationNumber()) {
+			// The native process does not notice database edits by itself.
+			decompiler.flushCache();
+			decompilerModification = current.getModificationNumber();
+		}
+		return decompiler;
+	}
+
+	private JsonElement decompile(JsonObject p) throws BridgeException {
+		Program current = requireProgram();
+		Address address = address(current, string(p, "address"));
+		Function function = current.getFunctionManager().getFunctionContaining(address);
+		if (function == null) {
+			throw new BridgeException("no_function", "No function at " + address);
+		}
+		DecompileResults results = decompilerFor(current).decompileFunction(function,
+			DECOMPILE_TIMEOUT_SECONDS, TaskMonitor.DUMMY);
+		ClangTokenGroup markup = results.getCCodeMarkup();
+		if (markup == null) {
+			throw new BridgeException("decompiler",
+				results.isTimedOut() ? "Decompiling timed out" : results.getErrorMessage());
+		}
+		lastResults = results;
+
+		JsonArray lines = new JsonArray();
+		for (ClangLine line : DecompilerUtils.toLines(markup)) {
+			JsonArray tokens = new JsonArray();
+			for (ClangToken token : line.getAllTokens()) {
+				tokens.add(renderToken(current, results.getHighFunction(), token));
+			}
+			JsonObject l = new JsonObject();
+			l.addProperty("indent", line.getIndentString().length());
+			l.add("tokens", tokens);
+			lines.add(l);
+		}
+		JsonObject o = new JsonObject();
+		o.addProperty("address", function.getEntryPoint().toString());
+		o.addProperty("name", function.getName(true));
+		o.addProperty("signature", function.getPrototypeString(false, false));
+		o.addProperty("warning", results.getErrorMessage());
+		o.add("lines", lines);
+		return o;
+	}
+
+	private static JsonObject renderToken(Program program, HighFunction high, ClangToken token) {
+		JsonObject o = new JsonObject();
+		o.addProperty("text", token.getText());
+		o.addProperty("color", colorName(token.getSyntaxType()));
+		Address address = token.getMinAddress();
+		if (address != null) {
+			o.addProperty("address", address.toString());
+		}
+		if (token instanceof ClangFuncNameToken name) {
+			Function target = DecompilerUtils.getFunction(program, name);
+			if (target != null && target.getEntryPoint().isMemoryAddress()) {
+				o.addProperty("target", target.getEntryPoint().toString());
+			}
+		}
+		HighSymbol symbol = high == null ? null : token.getHighSymbol(high);
+		if (symbol != null) {
+			if (symbol.isGlobal()) {
+				Address storage = symbol.getStorage().getMinAddress();
+				if (storage != null && storage.isMemoryAddress()) {
+					o.addProperty("target", storage.toString());
+				}
+			}
+			else {
+				o.addProperty("variable", symbol.getName());
+			}
+		}
+		return o;
+	}
+
+	private static String colorName(int syntaxType) {
+		return switch (syntaxType) {
+			case ClangToken.KEYWORD_COLOR -> "keyword";
+			case ClangToken.COMMENT_COLOR -> "comment";
+			case ClangToken.TYPE_COLOR -> "type";
+			case ClangToken.FUNCTION_COLOR -> "function";
+			case ClangToken.VARIABLE_COLOR -> "variable";
+			case ClangToken.CONST_COLOR -> "constant";
+			case ClangToken.PARAMETER_COLOR -> "parameter";
+			case ClangToken.GLOBAL_COLOR -> "global";
+			case ClangToken.ERROR_COLOR -> "error";
+			case ClangToken.SPECIAL_COLOR -> "special";
+			default -> "default";
+		};
+	}
+
+	//==============================================================================================
+	// Edits
+	//==============================================================================================
+
+	private Program requireEditable() throws BridgeException {
+		Program current = requireProgram();
+		if (analyzing) {
+			throw new BridgeException("busy", "Wait for analysis to finish before editing");
+		}
+		return current;
+	}
+
+	private JsonElement apply(Program current, String name, Command<Program> command)
+			throws BridgeException {
+		boolean applied = false;
+		int transaction = current.startTransaction(name);
+		try {
+			applied = command.applyTo(current);
+		}
+		finally {
+			current.endTransaction(transaction, applied);
+		}
+		if (!applied) {
+			throw new BridgeException("rejected", command.getStatusMsg());
+		}
+		changed(current);
+		return editState(current);
+	}
+
+	private JsonElement renameSymbol(JsonObject p) throws BridgeException {
+		Program current = requireEditable();
+		Address address = address(current, string(p, "address"));
+		String name = string(p, "name").trim();
+		if (current.getFunctionManager().getFunctionAt(address) != null) {
+			return apply(current, "Rename Function",
+				new SetFunctionNameCmd(address, name, SourceType.USER_DEFINED));
+		}
+		Symbol symbol = current.getSymbolTable().getPrimarySymbol(address);
+		if (symbol == null || symbol.isDynamic()) {
+			return apply(current, "Add Label",
+				new AddLabelCmd(address, name, SourceType.USER_DEFINED));
+		}
+		return apply(current, "Rename Label",
+			new RenameLabelCmd(symbol, name, SourceType.USER_DEFINED));
+	}
+
+	private JsonElement setComment(JsonObject p) throws BridgeException {
+		Program current = requireEditable();
+		Address address = address(current, string(p, "address"));
+		String text = string(p, "text");
+		CommentType type;
+		try {
+			type = CommentType.valueOf(string(p, "type").toUpperCase(Locale.ROOT));
+		}
+		catch (IllegalArgumentException e) {
+			throw new BridgeException("bad_request", "Unknown comment type");
+		}
+		return apply(current, "Set Comment",
+			new SetCommentCmd(address, type, text.isBlank() ? null : text));
+	}
+
+	private JsonElement renameVariable(JsonObject p) throws Exception {
+		Program current = requireEditable();
+		Address entry = address(current, string(p, "function"));
+		String from = string(p, "variable");
+		DecompileResults results = lastResults;
+		if (results == null || results.getHighFunction() == null ||
+			decompilerProgram != current ||
+			decompilerModification != current.getModificationNumber() ||
+			!results.getFunction().getEntryPoint().equals(entry)) {
+			throw new BridgeException("stale", "Decompile the function again first");
+		}
+		HighSymbol target = null;
+		Iterator<HighSymbol> symbols =
+			results.getHighFunction().getLocalSymbolMap().getSymbols();
+		while (symbols.hasNext()) {
+			HighSymbol symbol = symbols.next();
+			if (symbol.getName().equals(from)) {
+				target = symbol;
+				break;
+			}
+		}
+		if (target == null) {
+			throw new BridgeException("not_found", "No variable named " + from);
+		}
+		boolean applied = false;
+		int transaction = current.startTransaction("Rename Variable");
+		try {
+			HighFunctionDBUtil.updateDBVariable(target, string(p, "name").trim(), null,
+				SourceType.USER_DEFINED);
+			applied = true;
+		}
+		finally {
+			current.endTransaction(transaction, applied);
+		}
+		changed(current);
+		return editState(current);
+	}
+
+	private JsonElement undoOrRedo(boolean undo) throws Exception {
+		Program current = requireEditable();
+		if (undo ? !current.canUndo() : !current.canRedo()) {
+			throw new BridgeException("nothing", undo ? "Nothing to undo" : "Nothing to redo");
+		}
+		if (undo) {
+			current.undo();
+		}
+		else {
+			current.redo();
+		}
+		changed(current);
+		return editState(current);
+	}
+
+	//==============================================================================================
+	// Parameters
+	//==============================================================================================
+
+	private static boolean has(JsonObject p, String name) {
+		return p.has(name) && !p.get(name).isJsonNull();
+	}
+
+	private static String string(JsonObject p, String name) throws BridgeException {
+		if (!has(p, name)) {
+			throw new BridgeException("bad_request", "Missing parameter: " + name);
+		}
+		return p.get(name).getAsString();
+	}
+}

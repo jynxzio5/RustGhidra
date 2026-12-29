@@ -1,0 +1,872 @@
+//! The main window: menus, toolbar, docked panels, status bar, and the dialogs they lead to.
+
+use std::{cell::Cell, path::PathBuf, rc::Rc};
+
+use engine::{AnalysisOption, ListingPage, LoadSpec, RowKind};
+use gpui::{
+    App, AppContext, ClipboardItem, Context, Entity, FocusHandle, Focusable, InteractiveElement,
+    IntoElement, ParentElement, PathPromptOptions, Render, SharedString,
+    StatefulInteractiveElement, Styled, TaskExt, Window, div, prelude::FluentBuilder, px,
+};
+use gpui_component::{
+    ActiveTheme, Disableable, IconName, Sizable, StyledExt, TitleBar, WindowExt,
+    button::{Button, ButtonVariants},
+    checkbox::Checkbox,
+    dialog::DialogFooter,
+    dock::{DockArea, DockLayout, DockPlacement, DockSkin, Panel, panel_handle},
+    h_flex,
+    input::{Input, InputEvent, InputState},
+    menu::DropdownMenu,
+    notification::Notification,
+    progress::Progress,
+};
+use serde_json::{Map, Value, json};
+
+use crate::{
+    actions::*,
+    panels::{
+        DecompilerPanel, HexPanel, ListingPanel, ProjectPanel, TableKind, TablePanel, Target,
+    },
+    session::{Direction, Level, Phase, Session, SessionEvent, StartWith},
+};
+
+pub struct Workspace {
+    session: Entity<Session>,
+    focus: FocusHandle,
+    dock: Entity<DockArea>,
+    decompiler: Entity<DecompilerPanel>,
+    references: Entity<TablePanel>,
+    go_to: Entity<InputState>,
+    /// Set once the user has said what to do with unsaved edits, so closing goes through.
+    may_close: Rc<Cell<bool>>,
+}
+
+impl Workspace {
+    pub fn new(start_with: StartWith, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let session = Session::new(start_with, cx);
+        let listing = cx.new(|cx| ListingPanel::new(session.clone(), cx));
+        let decompiler = cx.new(|cx| DecompilerPanel::new(session.clone(), cx));
+        let hex = cx.new(|cx| HexPanel::new(session.clone(), cx));
+        let project = cx.new(|cx| ProjectPanel::new(session.clone(), cx));
+        let mut table = |kind| cx.new(|cx| TablePanel::new(kind, session.clone(), window, cx));
+        let functions = table(TableKind::Functions);
+        let symbols = table(TableKind::Symbols);
+        let strings = table(TableKind::Strings);
+        let references = table(TableKind::References);
+
+        let (dock, _skin) = DockSkin::dock_area("main", Some(1), window, cx);
+        dock.update(cx, |dock, cx| {
+            let center = DockLayout::h_split()
+                .child(tab(DockLayout::tabs(), &listing, cx), None)
+                .child(tab(DockLayout::tabs(), &decompiler, cx), Some(px(560.)));
+            dock.set_center(center, window, cx);
+            let tables = tab(tab(DockLayout::tabs(), &functions, cx), &symbols, cx);
+            let left = DockLayout::v_split()
+                .child(tab(DockLayout::tabs(), &project, cx), Some(px(240.)))
+                .child(tables, None);
+            dock.set_dock(DockPlacement::Left, left, window, cx);
+            dock.set_dock_size(DockPlacement::Left, px(330.), window, cx);
+            let bottom = tab(tab(DockLayout::tabs(), &strings, cx), &references, cx);
+            let bottom = tab(bottom, &hex, cx);
+            dock.set_dock(DockPlacement::Bottom, bottom, window, cx);
+            dock.set_dock_size(DockPlacement::Bottom, px(230.), window, cx);
+        });
+
+        let go_to = cx.new(|cx| InputState::new(window, cx).placeholder("Go to address or symbol"));
+        cx.subscribe_in(&go_to, window, |this, input, event, window, cx| {
+            if let InputEvent::PressEnter { .. } = event {
+                let text = input.read(cx).value().trim().to_string();
+                if !text.is_empty() {
+                    this.session
+                        .update(cx, |session, cx| session.go_to(text, cx));
+                    input.update(cx, |input, cx| input.set_value("", window, cx));
+                    window.focus(&this.focus, cx);
+                }
+            }
+        })
+        .detach();
+        cx.observe(&session, |_, _, cx| cx.notify()).detach();
+        cx.subscribe_in(&session, window, Self::on_session_event)
+            .detach();
+
+        let may_close = Rc::new(Cell::new(false));
+        let this = cx.weak_entity();
+        let allowed = may_close.clone();
+        window.on_window_should_close(cx, move |window, cx| {
+            allowed.get()
+                || this
+                    .update(cx, |this, cx| this.try_close(window, cx))
+                    .unwrap_or(true)
+        });
+
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
+        Self {
+            session,
+            focus,
+            dock,
+            decompiler,
+            references,
+            go_to,
+            may_close,
+        }
+    }
+
+    fn on_session_event(
+        &mut self,
+        _: &Entity<Session>,
+        event: &SessionEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            SessionEvent::Notice(level, text) => {
+                let note = match level {
+                    Level::Info => Notification::info(text.clone()),
+                    Level::Error => Notification::error(text.clone()).autohide(false),
+                };
+                window.push_notification(note, cx);
+            }
+            SessionEvent::ProgramOpened => {
+                let analyzed = self
+                    .session
+                    .read(cx)
+                    .program
+                    .as_ref()
+                    .is_some_and(|info| info.analyzed);
+                if !analyzed {
+                    self.choose_analysis(window, cx);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    //---- Unsaved edits ----------------------------------------------------------------------
+
+    /// Runs `then(save)`, first asking about unsaved edits if there are any.
+    fn with_edits_settled(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        then: impl Fn(&mut Self, bool, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        if !self.session.read(cx).edit.changed {
+            then(self, false, window, cx);
+            return;
+        }
+        let name = self
+            .session
+            .read(cx)
+            .program
+            .as_ref()
+            .map(|p| p.name.clone());
+        let title = format!("Save changes to {}?", name.unwrap_or_default());
+        let this = cx.weak_entity();
+        let then = Rc::new(then);
+        window.open_dialog(cx, move |dialog, _, _| {
+            let choose = |save: bool| {
+                let (this, then) = (this.clone(), then.clone());
+                move |_: &gpui::ClickEvent, window: &mut Window, cx: &mut App| {
+                    window.close_dialog(cx);
+                    this.update(cx, |this, cx| then(this, save, window, cx))
+                        .ok();
+                }
+            };
+            dialog
+                .title(title.clone())
+                .child("Changes you do not save are lost.")
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new("cancel")
+                                .label("Cancel")
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("discard")
+                                .label("Discard")
+                                .on_click(choose(false)),
+                        )
+                        .child(
+                            Button::new("save")
+                                .primary()
+                                .label("Save")
+                                .on_click(choose(true)),
+                        ),
+                )
+        });
+    }
+
+    /// Returns whether the window may close right now.
+    fn try_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.session.read(cx).edit.changed {
+            self.session.update(cx, |session, _| session.shut_down());
+            return true;
+        }
+        self.with_edits_settled(window, cx, |this, save, window, cx| {
+            if !save {
+                this.finish_closing(window, cx);
+                return;
+            }
+            let saved = this
+                .session
+                .read(cx)
+                .request::<Value>("program.save", json!({}));
+            cx.spawn_in(window, async move |this, cx| {
+                let saved = saved.await;
+                this.update_in(cx, |this, window, cx| match saved {
+                    Ok(_) => this.finish_closing(window, cx),
+                    // Keep the window, and the edits, if they could not be written.
+                    Err(error) => this.session.update(cx, |session, cx| {
+                        session.notice(Level::Error, format!("Not saved: {error}"), cx);
+                    }),
+                })
+            })
+            .detach_and_log_err(cx);
+        });
+        false
+    }
+
+    fn finish_closing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.may_close.set(true);
+        self.session.update(cx, |session, _| session.shut_down());
+        window.remove_window();
+    }
+
+    fn quit(&mut self, _: &Quit, window: &mut Window, cx: &mut Context<Self>) {
+        if self.try_close(window, cx) {
+            window.remove_window();
+        }
+    }
+
+    //---- Projects and files -----------------------------------------------------------------
+
+    fn new_project(&mut self, _: &NewProject, window: &mut Window, cx: &mut Context<Self>) {
+        self.with_edits_settled(window, cx, |_, save, window, cx| {
+            let folder = std::env::home_dir().unwrap_or_default();
+            let path = cx.prompt_for_new_path(&folder, Some("My project"));
+            cx.spawn_in(window, async move |this, cx| {
+                if let Some(path) = path.await?? {
+                    this.update(cx, |this, cx| {
+                        this.session
+                            .update(cx, |s, cx| s.open_project_at(path, true, save, cx));
+                    })?;
+                }
+                anyhow::Ok(())
+            })
+            .detach_and_log_err(cx);
+        });
+    }
+
+    fn open_project(&mut self, _: &OpenProject, window: &mut Window, cx: &mut Context<Self>) {
+        self.with_edits_settled(window, cx, |_, save, window, cx| {
+            let paths = prompt_for_file("Choose a project's .gpr file", cx);
+            cx.spawn_in(window, async move |this, cx| {
+                let Some(path) = paths.await??.and_then(|paths| paths.into_iter().next()) else {
+                    return anyhow::Ok(());
+                };
+                this.update(cx, |this, cx| {
+                    this.session.update(cx, |session, cx| {
+                        if path
+                            .extension()
+                            .is_some_and(|e| e.eq_ignore_ascii_case("gpr"))
+                        {
+                            session.open_project_at(path, false, save, cx);
+                        } else {
+                            session.notice(Level::Error, "Choose a file that ends in .gpr", cx);
+                        }
+                    });
+                })
+            })
+            .detach_and_log_err(cx);
+        });
+    }
+
+    fn import_file(&mut self, _: &ImportFile, window: &mut Window, cx: &mut Context<Self>) {
+        if self.session.read(cx).project.is_none() {
+            self.session.update(cx, |session, cx| {
+                session.notice(Level::Info, "Create or open a project first", cx);
+            });
+            return;
+        }
+        self.with_edits_settled(window, cx, |_, save, window, cx| {
+            let paths = prompt_for_file("Choose a program to import", cx);
+            cx.spawn_in(window, async move |this, cx| {
+                let Some(path) = paths.await??.and_then(|paths| paths.into_iter().next()) else {
+                    return anyhow::Ok(());
+                };
+                let file = path.to_string_lossy().into_owned();
+                let probe = this.update(cx, |this, cx| {
+                    let params = json!({ "file": file });
+                    this.session
+                        .read(cx)
+                        .request::<Vec<LoadSpec>>("import.probe", params)
+                })?;
+                let specs = probe.await;
+                this.update_in(cx, |this, window, cx| {
+                    this.session.update(cx, |session, cx| match specs {
+                        Err(error) => session.notice(Level::Error, error.to_string(), cx),
+                        Ok(specs) if specs.iter().any(|spec| spec.preferred) => {
+                            session.import(file, None, save, cx);
+                        }
+                        Ok(specs) => {
+                            let session = cx.entity();
+                            choose_loader(session, file, specs, save, window, cx);
+                        }
+                    });
+                })
+            })
+            .detach_and_log_err(cx);
+        });
+    }
+
+    fn open_program(&mut self, action: &OpenProgram, window: &mut Window, cx: &mut Context<Self>) {
+        let path = action.0.clone();
+        self.with_edits_settled(window, cx, move |this, save, _, cx| {
+            let path = path.clone();
+            this.session
+                .update(cx, |session, cx| session.open_program(path, save, cx));
+        });
+    }
+
+    //---- Analysis ---------------------------------------------------------------------------
+
+    fn choose_analysis(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let session = self.session.clone();
+        if session.read(cx).program.is_none() {
+            return;
+        }
+        let options = session
+            .read(cx)
+            .request::<Vec<AnalysisOption>>("analysis.options", json!({}));
+        cx.spawn_in(window, async move |_, cx| {
+            let options = options.await?;
+            cx.update(|window, cx| analysis_dialog(session, options, window, cx))
+        })
+        .detach_and_log_err(cx);
+    }
+
+    //---- Editing ----------------------------------------------------------------------------
+
+    fn rename(&mut self, _: &Rename, window: &mut Window, cx: &mut Context<Self>) {
+        let decompiler = self.decompiler.read(cx);
+        let in_decompiler = decompiler.focus_handle(cx).contains_focused(window, cx);
+        let session = self.session.clone();
+        if in_decompiler {
+            match decompiler.target().cloned() {
+                Some(Target::Variable { function, name }) => {
+                    let variable = name.clone();
+                    ask_for_text("Rename variable", name, window, cx, move |name, cx| {
+                        let params =
+                            json!({ "function": function, "variable": variable, "name": name });
+                        session.update(cx, |s, cx| s.edit("rename.variable", params, cx));
+                    });
+                }
+                Some(Target::Symbol { address, name }) => {
+                    ask_for_text("Rename symbol", name, window, cx, move |name, cx| {
+                        let params = json!({ "address": address, "name": name });
+                        session.update(cx, |s, cx| s.edit("rename.symbol", params, cx));
+                    });
+                }
+                None => session.update(cx, |session, cx| {
+                    session.notice(Level::Info, "Click a name in the decompiler first", cx);
+                }),
+            }
+            return;
+        }
+        self.with_rows_at_cursor(window, cx, |address, page, session, window, cx| {
+            let name = page
+                .rows
+                .iter()
+                .take_while(|row| row.address == address.as_ref())
+                .find(|row| matches!(row.kind, RowKind::Function | RowKind::Label))
+                .and_then(|row| row.text.as_deref())
+                .and_then(|name| name.rsplit("::").next())
+                .unwrap_or_default()
+                .to_string();
+            let title = if name.is_empty() {
+                "Add label"
+            } else {
+                "Rename"
+            };
+            ask_for_text(title, name, window, cx, move |name, cx| {
+                let params = json!({ "address": address, "name": name });
+                session.update(cx, |s, cx| s.edit("rename.symbol", params, cx));
+            });
+        });
+    }
+
+    fn edit_comment(&mut self, _: &EditComment, window: &mut Window, cx: &mut Context<Self>) {
+        self.with_rows_at_cursor(window, cx, |address, page, session, window, cx| {
+            let comment = page
+                .rows
+                .iter()
+                .take_while(|row| row.address == address.as_ref())
+                .find_map(|row| row.comment.clone())
+                .unwrap_or_default();
+            ask_for_text("Comment", comment, window, cx, move |text, cx| {
+                let params = json!({ "address": address, "type": "eol", "text": text });
+                session.update(cx, |s, cx| s.edit("comment.set", params, cx));
+            });
+        });
+    }
+
+    /// Looks up what the engine has at the cursor, so dialogs start from the real current value.
+    fn with_rows_at_cursor(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(SharedString, ListingPage, Entity<Session>, &mut Window, &mut App) + 'static,
+    ) {
+        let session = self.session.clone();
+        let Some(address) = session.read(cx).cursor().cloned() else {
+            return;
+        };
+        let page = session
+            .read(cx)
+            .request::<ListingPage>("listing.at", json!({ "address": address }));
+        cx.spawn_in(window, async move |_, cx| {
+            let page = page.await;
+            cx.update(|window, cx| match page {
+                Ok(page) => then(address, page, session, window, cx),
+                Err(error) => session.update(cx, |session, cx| {
+                    session.notice(Level::Error, error.to_string(), cx);
+                }),
+            })
+        })
+        .detach_and_log_err(cx);
+    }
+
+    fn show_references(&mut self, _: &ShowReferences, window: &mut Window, cx: &mut Context<Self>) {
+        let decompiler = self.decompiler.read(cx);
+        let from_decompiler = match decompiler.target() {
+            Some(Target::Symbol { address, .. })
+                if decompiler.focus_handle(cx).contains_focused(window, cx) =>
+            {
+                Some(SharedString::from(address.clone()))
+            }
+            _ => None,
+        };
+        let Some(address) = from_decompiler.or_else(|| self.session.read(cx).cursor().cloned())
+        else {
+            return;
+        };
+        self.references
+            .update(cx, |panel, cx| panel.show_references_to(address, cx));
+        let panel = self.references.entity_id().into();
+        self.dock.update(cx, |dock, cx| {
+            if !dock.is_dock_open(DockPlacement::Bottom) {
+                dock.toggle_dock(DockPlacement::Bottom, window, cx);
+            }
+            dock.select_panel(panel, window, cx);
+        });
+    }
+
+    fn copy_address(&mut self, _: &CopyAddress, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(address) = self.session.read(cx).cursor() {
+            cx.write_to_clipboard(ClipboardItem::new_string(address.to_string()));
+        }
+    }
+
+    //---- Drawing ----------------------------------------------------------------------------
+
+    fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let session = self.session.read(cx);
+        let idle = session.is_idle();
+        let has_project = session.project.is_some();
+        let has_program = session.program.is_some();
+        let edit = session.edit.clone();
+        let (can_back, can_forward) = (
+            session.can_go(Direction::Back),
+            session.can_go(Direction::Forward),
+        );
+        let menu_button = |name: &'static str| Button::new(name).label(name).ghost().xsmall();
+        let undo_label = labelled("Undo", edit.undo_name.as_deref());
+        let redo_label = labelled("Redo", edit.redo_name.as_deref());
+
+        TitleBar::new().child(
+            h_flex()
+                .gap_1()
+                .child(
+                    div()
+                        .pr_3()
+                        .text_sm()
+                        .font_semibold()
+                        .text_color(cx.theme().primary)
+                        .child("rustGhidra"),
+                )
+                .child(menu_button("File").dropdown_menu(move |menu, _, _| {
+                    menu.menu_with_enable("New project…", Box::new(NewProject), idle)
+                        .menu_with_enable("Open project…", Box::new(OpenProject), idle)
+                        .separator()
+                        .menu_with_enable("Import file…", Box::new(ImportFile), idle && has_project)
+                        .menu_with_enable("Save", Box::new(Save), idle && edit.changed)
+                        .separator()
+                        .menu("Quit", Box::new(Quit))
+                }))
+                .child(menu_button("Edit").dropdown_menu(move |menu, _, _| {
+                    menu.menu_with_enable(undo_label.clone(), Box::new(Undo), edit.can_undo)
+                        .menu_with_enable(redo_label.clone(), Box::new(Redo), edit.can_redo)
+                        .separator()
+                        .menu_with_enable("Rename or add label…", Box::new(Rename), has_program)
+                        .menu_with_enable("Edit comment…", Box::new(EditComment), has_program)
+                }))
+                .child(menu_button("Navigate").dropdown_menu(move |menu, _, _| {
+                    menu.menu_with_enable("Go to…", Box::new(GoTo), has_program)
+                        .menu_with_enable("Back", Box::new(GoBack), can_back)
+                        .menu_with_enable("Forward", Box::new(GoForward), can_forward)
+                        .separator()
+                        .menu_with_enable("Show references", Box::new(ShowReferences), has_program)
+                }))
+                .child(menu_button("Analysis").dropdown_menu(move |menu, _, _| {
+                    menu.menu_with_enable("Analyze…", Box::new(Analyze), idle && has_program)
+                        .menu_with_enable("Stop current job", Box::new(CancelJob), !idle)
+                })),
+        )
+    }
+
+    fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let session = self.session.read(cx);
+        let button = |id: &'static str, icon: IconName, tip: &'static str| {
+            Button::new(id).icon(icon).ghost().small().tooltip(tip)
+        };
+        h_flex()
+            .px_2()
+            .py_1()
+            .gap_1()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(
+                button("back", IconName::ArrowLeft, "Back (Alt+Left)")
+                    .disabled(!session.can_go(Direction::Back))
+                    .on_click(|_, window, cx| window.dispatch_action(Box::new(GoBack), cx)),
+            )
+            .child(
+                button("forward", IconName::ArrowRight, "Forward (Alt+Right)")
+                    .disabled(!session.can_go(Direction::Forward))
+                    .on_click(|_, window, cx| window.dispatch_action(Box::new(GoForward), cx)),
+            )
+            .child(div().w(px(320.)).child(Input::new(&self.go_to).small()))
+            .child(div().flex_1())
+            .children(session.program.as_ref().map(|program| {
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(format!(
+                        "{}{}  ·  {}  ·  {}",
+                        program.name,
+                        if session.edit.changed {
+                            " (unsaved)"
+                        } else {
+                            ""
+                        },
+                        program.language,
+                        program.format.as_deref().unwrap_or("unknown format"),
+                    ))
+            }))
+    }
+
+    fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let session = self.session.read(cx);
+        let theme = cx.theme();
+        let (text, color) = match &session.phase {
+            Phase::Starting => ("Starting the engine…".into(), theme.muted_foreground),
+            Phase::Ready(info) => (
+                format!("Engine {} ready", info.version).into(),
+                theme.muted_foreground,
+            ),
+            Phase::Failed(reason) => (reason.clone(), theme.danger),
+        };
+        h_flex()
+            .h(px(26.))
+            .px_3()
+            .gap_3()
+            .text_xs()
+            .bg(theme.status_bar)
+            .border_t_1()
+            .border_color(theme.status_bar_border)
+            .child(div().text_color(color).child(text))
+            .child(div().flex_1())
+            .children(session.job.as_ref().map(|job| {
+                let detail = job.progress.message.clone().unwrap_or_default();
+                let bar = Progress::new("job").w(px(140.));
+                h_flex()
+                    .gap_2()
+                    .child(job.title.clone())
+                    .child(
+                        div()
+                            .max_w(px(420.))
+                            .truncate()
+                            .text_color(theme.muted_foreground)
+                            .child(detail),
+                    )
+                    .child(match job.progress.fraction() {
+                        Some(fraction) => bar.value(fraction * 100.),
+                        None => bar.loading(true),
+                    })
+                    .child(
+                        Button::new("stop")
+                            .xsmall()
+                            .ghost()
+                            .label(if job.cancelling {
+                                "Stopping…"
+                            } else {
+                                "Stop"
+                            })
+                            .disabled(job.cancelling)
+                            .on_click(|_, window, cx| {
+                                window.dispatch_action(Box::new(CancelJob), cx);
+                            }),
+                    )
+            }))
+            .children(session.cursor().cloned())
+    }
+}
+
+/// Adds a panel to a tab group. The handle is what lets the tab show the panel's own title.
+fn tab<P: Panel>(tabs: DockLayout, panel: &Entity<P>, cx: &App) -> DockLayout {
+    tabs.panel_view(panel_handle(panel.clone()), cx)
+}
+
+fn labelled(verb: &str, name: Option<&str>) -> SharedString {
+    match name {
+        Some(name) if !name.is_empty() => format!("{verb} {}", name.to_lowercase()).into(),
+        _ => verb.to_string().into(),
+    }
+}
+
+type ChosenPaths = futures::channel::oneshot::Receiver<anyhow::Result<Option<Vec<PathBuf>>>>;
+
+fn prompt_for_file(prompt: &'static str, cx: &App) -> ChosenPaths {
+    cx.prompt_for_paths(PathPromptOptions {
+        files: true,
+        directories: false,
+        multiple: false,
+        prompt: Some(prompt.into()),
+    })
+}
+
+/// Asks for one line of text. Enter accepts it.
+fn ask_for_text(
+    title: &'static str,
+    initial: String,
+    window: &mut Window,
+    cx: &mut App,
+    accept: impl Fn(String, &mut App) + 'static,
+) {
+    let input = cx.new(|cx| InputState::new(window, cx).default_value(initial.clone()));
+    let first_time = Cell::new(true);
+    let accept = Rc::new(accept);
+    window.open_dialog(cx, move |dialog, window, cx| {
+        if first_time.replace(false) {
+            input.update(cx, |input, cx| {
+                input.focus(window, cx);
+                input.select_all(window, cx);
+            });
+        }
+        let submit = {
+            let (input, accept, initial) = (input.clone(), accept.clone(), initial.clone());
+            move |cx: &mut App| {
+                let text = input.read(cx).value().trim().to_string();
+                if text != initial {
+                    accept(text, cx);
+                }
+            }
+        };
+        let on_enter = submit.clone();
+        dialog
+            .title(title)
+            .child(Input::new(&input))
+            .on_ok(move |_, _, cx| {
+                on_enter(cx);
+                true
+            })
+            .footer(
+                DialogFooter::new()
+                    .child(
+                        Button::new("cancel")
+                            .label("Cancel")
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    )
+                    .child(Button::new("ok").primary().label("OK").on_click(
+                        move |_, window, cx| {
+                            window.close_dialog(cx);
+                            submit(cx);
+                        },
+                    )),
+            )
+    });
+}
+
+/// Lists every way to load a file when the engine does not recognize its format.
+fn choose_loader(
+    session: Entity<Session>,
+    file: String,
+    specs: Vec<LoadSpec>,
+    save: bool,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if specs.is_empty() {
+        session.update(cx, |session, cx| {
+            session.notice(Level::Error, "No loader can read this file", cx);
+        });
+        return;
+    }
+    let specs = Rc::new(specs);
+    window.open_dialog(cx, move |dialog, _, cx| {
+        let choices = specs.iter().enumerate().map(|(index, spec)| {
+            let (session, file, spec) = (session.clone(), file.clone(), spec.clone());
+            let label = format!(
+                "{}  {}  {}",
+                spec.loader,
+                spec.language.as_deref().unwrap_or_default(),
+                spec.compiler.as_deref().unwrap_or_default()
+            );
+            div()
+                .id(("spec", index))
+                .px_2()
+                .py_1()
+                .cursor_pointer()
+                .hover(|style| style.bg(cx.theme().table_hover))
+                .child(label)
+                .on_click(move |_, window, cx| {
+                    window.close_dialog(cx);
+                    let (file, spec) = (file.clone(), spec.clone());
+                    session.update(cx, |session, cx| session.import(file, Some(spec), save, cx));
+                })
+        });
+        dialog
+            .title("Choose how to load this file")
+            .w(px(640.))
+            .child(
+                div()
+                    .id("specs")
+                    .max_h(px(420.))
+                    .overflow_y_scroll()
+                    .text_sm()
+                    .children(choices),
+            )
+    });
+}
+
+fn analysis_dialog(
+    session: Entity<Session>,
+    options: Vec<AnalysisOption>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let enabled: Rc<Vec<Cell<bool>>> = Rc::new(
+        options
+            .iter()
+            .map(|option| Cell::new(option.enabled))
+            .collect(),
+    );
+    let options = Rc::new(options);
+    window.open_dialog(cx, move |dialog, _, _| {
+        let boxes = options.iter().enumerate().map(|(index, option)| {
+            let enabled = enabled.clone();
+            Checkbox::new(("analyzer", index))
+                .label(option.name.clone())
+                .checked(enabled[index].get())
+                .when_some(option.description.clone(), |checkbox, text| {
+                    checkbox.tooltip(text)
+                })
+                .on_change(move |checked, window, _| {
+                    enabled[index].set(*checked);
+                    window.refresh();
+                })
+        });
+        let (session, options, enabled) = (session.clone(), options.clone(), enabled.clone());
+        dialog
+            .title("Analyze this program?")
+            .w(px(560.))
+            .child(
+                div()
+                    .id("analyzers")
+                    .v_flex()
+                    .gap_1()
+                    .max_h(px(440.))
+                    .overflow_y_scroll()
+                    .children(boxes),
+            )
+            .footer(
+                DialogFooter::new()
+                    .child(
+                        Button::new("later")
+                            .label("Not now")
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    )
+                    .child(Button::new("analyze").primary().label("Analyze").on_click(
+                        move |_, window, cx| {
+                            window.close_dialog(cx);
+                            let chosen: Map<String, Value> = options
+                                .iter()
+                                .zip(enabled.iter())
+                                .map(|(option, on)| (option.name.clone(), on.get().into()))
+                                .collect();
+                            session.update(cx, |s, cx| s.analyze(chosen.into(), cx));
+                        },
+                    )),
+            )
+    });
+}
+
+impl Render for Workspace {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .id("workspace")
+            .track_focus(&self.focus)
+            .size_full()
+            .v_flex()
+            .bg(cx.theme().background)
+            .text_color(cx.theme().foreground)
+            .on_action(cx.listener(Self::new_project))
+            .on_action(cx.listener(Self::open_project))
+            .on_action(cx.listener(Self::import_file))
+            .on_action(cx.listener(Self::open_program))
+            .on_action(cx.listener(Self::quit))
+            .on_action(cx.listener(Self::rename))
+            .on_action(cx.listener(Self::edit_comment))
+            .on_action(cx.listener(Self::show_references))
+            .on_action(cx.listener(Self::copy_address))
+            .on_action(cx.listener(|this, _: &Analyze, window, cx| {
+                this.choose_analysis(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &Save, _, cx| {
+                this.session.update(cx, |session, cx| {
+                    if session.edit.changed {
+                        session.save(cx);
+                    }
+                });
+            }))
+            .on_action(cx.listener(|this, _: &CancelJob, _, cx| {
+                this.session
+                    .update(cx, |session, cx| session.cancel_job(cx));
+            }))
+            .on_action(cx.listener(|this, _: &Undo, _, cx| {
+                this.session
+                    .update(cx, |s, cx| s.edit("edit.undo", json!({}), cx));
+            }))
+            .on_action(cx.listener(|this, _: &Redo, _, cx| {
+                this.session
+                    .update(cx, |s, cx| s.edit("edit.redo", json!({}), cx));
+            }))
+            .on_action(cx.listener(|this, _: &GoBack, _, cx| {
+                this.session
+                    .update(cx, |session, cx| session.go(Direction::Back, cx));
+            }))
+            .on_action(cx.listener(|this, _: &GoForward, _, cx| {
+                this.session
+                    .update(cx, |session, cx| session.go(Direction::Forward, cx));
+            }))
+            .on_action(cx.listener(|this, _: &GoTo, window, cx| {
+                this.go_to.update(cx, |input, cx| input.focus(window, cx));
+            }))
+            .child(self.render_title_bar(cx))
+            .child(self.render_toolbar(cx))
+            .child(div().flex_1().min_h_0().child(self.dock.clone()))
+            .child(self.render_status_bar(cx))
+    }
+}

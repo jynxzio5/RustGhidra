@@ -1,0 +1,149 @@
+# Builds and tests the app for Windows and Linux on every push. A push to main also publishes the
+# result as a new version.
+name: Build
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  VERSION: 0.1.${{ github.run_number }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: windows-x64
+            os: windows-2025
+            sample: C:\Windows\System32\whoami.exe
+          - name: linux-x64
+            os: ubuntu-24.04
+            sample: /usr/bin/whoami
+    env:
+      PACKAGE: rustGhidra-0.1.${{ github.run_number }}-${{ matrix.name }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 25
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+
+      - name: Prepare the engine
+        run: python scripts/engine.py
+
+      - name: Install the libraries the app needs
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang libfontconfig-dev libfreetype-dev libssl-dev libwayland-dev libx11-xcb-dev \
+            libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libzstd-dev \
+            imagemagick libvulkan1 mesa-vulkan-drivers xvfb
+
+      - name: Reuse compiled dependencies
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target
+          key: cargo-${{ matrix.name }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+
+      - name: Check the formatting
+        run: cargo fmt --all --check
+
+      - name: Build
+        run: cargo build --release --workspace --locked
+
+      - name: Run the unit tests
+        run: cargo test --release --workspace --locked
+
+      - name: Package
+        run: python scripts/package.py "$PACKAGE"
+
+      # The next two steps use what people will download, with its own Java and nothing else.
+      - name: Test the packaged engine
+        env:
+          RUSTGHIDRA_SAMPLE: ${{ matrix.sample }}
+          RUSTGHIDRA_ENGINE: ${{ github.workspace }}/dist/rustGhidra-0.1.${{ github.run_number }}-${{ matrix.name }}/engine
+        run: cargo test --release --workspace --locked -- --ignored
+
+      - name: Open the packaged app
+        if: runner.os == 'Linux'
+        run: |
+          Xvfb :9 -screen 0 1600x1000x24 &
+          sleep 2
+          export DISPLAY=:9
+          "dist/$PACKAGE/rustghidra" > app.log 2>&1 &
+          app=$!
+          sleep 25
+          import -window root window.png || true
+          cat app.log
+          kill -0 "$app" || { echo "::error::The app did not stay open"; exit 1; }
+          kill "$app"
+
+      - uses: actions/upload-artifact@v7
+        if: runner.os == 'Linux' && !cancelled()
+        with:
+          name: linux-window
+          path: |
+            window.png
+            app.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: package-${{ matrix.name }}
+          path: |
+            dist/*.zip
+            dist/*.tar.gz
+          compression-level: 0
+          retention-days: 7
+
+  release:
+    name: Publish
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: package-*
+          merge-multiple: true
+          path: files
+
+      - name: Publish the new version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CHANGES: ${{ github.event.head_commit.message }}
+        run: |
+          cd files
+          sha256sum * > SHA256SUMS.txt
+          {
+            printf '%s\n\n' "$CHANGES" | grep -v '^Co-Authored-By:' || true
+            echo 'Unpack the file for your system and start `rustghidra`. Java is included.'
+          } > ../notes.md
+          gh release create "v$VERSION" * --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "rustGhidra $VERSION" --notes-file ../notes.md

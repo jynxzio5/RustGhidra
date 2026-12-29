@@ -1,0 +1,4 @@
+# gpui 0.3 uses standard library functions that Rust 1.99 does not have yet.
+[toolchain]
+channel = "1.100.1"
+components = ["clippy", "rustfmt"]

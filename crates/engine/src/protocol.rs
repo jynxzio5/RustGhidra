@@ -1,0 +1,340 @@
+//! The shapes of everything the engine sends.
+
+use serde::Deserialize;
+use serde_json::Value;
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum Message {
+    Event(Event),
+    Reply {
+        id: u64,
+        #[serde(default)]
+        result: Value,
+        error: Option<Refusal>,
+    },
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct Refusal {
+    pub kind: String,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(tag = "event", content = "data")]
+pub enum Event {
+    #[serde(rename = "ready")]
+    Ready(EngineInfo),
+    #[serde(rename = "progress")]
+    Progress(Progress),
+    /// The open program was edited, undone, redone or analyzed.
+    #[serde(rename = "program.changed")]
+    ProgramChanged(EditState),
+    /// The process has ended. Sent by this crate, not by the engine.
+    #[serde(skip)]
+    Stopped { code: Option<i32> },
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct EngineInfo {
+    pub version: String,
+    pub java: String,
+    pub protocol: u32,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct Progress {
+    pub job: String,
+    #[serde(default)]
+    pub message: Option<String>,
+    pub progress: i64,
+    pub maximum: i64,
+}
+
+impl Progress {
+    /// How far along the job is, from 0 to 1, or `None` when the engine cannot tell.
+    pub fn fraction(&self) -> Option<f32> {
+        (self.maximum > 0 && self.progress >= 0)
+            .then(|| (self.progress as f32 / self.maximum as f32).min(1.0))
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct EditState {
+    pub changed: bool,
+    pub can_undo: bool,
+    pub can_redo: bool,
+    pub undo_name: Option<String>,
+    pub redo_name: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct ProjectInfo {
+    pub name: String,
+    pub directory: String,
+    pub files: Vec<ProjectFile>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct ProjectFile {
+    pub path: String,
+    pub name: String,
+    #[serde(rename = "type")]
+    pub content_type: String,
+    pub program: bool,
+    pub modified: i64,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct LoadSpec {
+    pub loader: String,
+    pub loader_class: String,
+    pub language: Option<String>,
+    pub compiler: Option<String>,
+    pub preferred: bool,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct Imported {
+    pub path: String,
+    pub count: usize,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct ProgramInfo {
+    pub name: String,
+    pub path: String,
+    pub format: Option<String>,
+    pub executable_path: Option<String>,
+    pub sha256: Option<String>,
+    pub language: String,
+    pub compiler: String,
+    pub image_base: String,
+    pub analyzed: bool,
+    pub functions: usize,
+    pub symbols: usize,
+    pub entry: Option<String>,
+    pub blocks: Vec<MemoryBlock>,
+    pub edit: EditState,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct MemoryBlock {
+    pub name: String,
+    pub start: String,
+    pub end: String,
+    pub size: u64,
+    pub read: bool,
+    pub write: bool,
+    pub execute: bool,
+    pub initialized: bool,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct AnalysisOption {
+    pub name: String,
+    pub enabled: bool,
+    pub description: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct AnalysisResult {
+    pub cancelled: bool,
+    pub log: String,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize)]
+pub struct ListingInfo {
+    pub generation: u64,
+    pub total: usize,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct ListingPage {
+    pub generation: u64,
+    pub start: usize,
+    pub rows: Vec<ListingRow>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RowKind {
+    Block,
+    Function,
+    PreComment,
+    Label,
+    Unit,
+    Undefined,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct ListingRow {
+    pub address: String,
+    pub kind: RowKind,
+    pub length: u64,
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub detail: Option<String>,
+    #[serde(default)]
+    pub xrefs: usize,
+    #[serde(default)]
+    pub bytes: Option<String>,
+    #[serde(default)]
+    pub code: bool,
+    #[serde(default)]
+    pub mnemonic: Option<String>,
+    #[serde(default)]
+    pub operands: Vec<Operand>,
+    #[serde(default)]
+    pub comment: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct Operand {
+    pub text: String,
+    pub target: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct Location {
+    pub address: String,
+    pub row: Option<usize>,
+}
+
+/// A table the engine may have cut short. Show `truncated` to the user when it is set.
+#[derive(Clone, Debug, Deserialize)]
+pub struct Rows<T> {
+    pub rows: Vec<T>,
+    pub truncated: bool,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct Function {
+    pub address: String,
+    pub name: String,
+    pub signature: String,
+    pub size: u64,
+    pub thunk: bool,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct Symbol {
+    pub name: String,
+    pub namespace: String,
+    pub address: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub source: String,
+    pub external: bool,
+    pub exported: bool,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct DefinedString {
+    pub address: String,
+    pub value: Option<String>,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub length: usize,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct Xref {
+    pub from: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub function: Option<String>,
+    pub text: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct Bytes {
+    pub address: String,
+    pub length: usize,
+    /// Hex digits, or `None` for memory that has no contents.
+    pub bytes: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct Decompiled {
+    pub address: String,
+    pub name: String,
+    pub signature: String,
+    pub warning: Option<String>,
+    pub lines: Vec<CodeLine>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct CodeLine {
+    pub indent: usize,
+    pub tokens: Vec<CodeToken>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum TokenColor {
+    Keyword,
+    Comment,
+    Type,
+    Function,
+    Variable,
+    Constant,
+    Parameter,
+    Global,
+    Error,
+    Special,
+    Default,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct CodeToken {
+    pub text: String,
+    pub color: TokenColor,
+    /// Where in the program this token came from.
+    pub address: Option<String>,
+    /// Where following this token leads.
+    pub target: Option<String>,
+    /// The local variable or parameter this token names.
+    pub variable: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(text: &str) -> Message {
+        serde_json::from_str(text).unwrap()
+    }
+
+    #[test]
+    fn tells_events_from_replies() {
+        let ready = r#"{"event":"ready","data":{"version":"12.2","java":"25","protocol":1}}"#;
+        assert!(
+            matches!(parse(ready), Message::Event(Event::Ready(info)) if info.version == "12.2")
+        );
+
+        let Message::Reply { id, result, error } = parse(r#"{"id":4,"result":null}"#) else {
+            panic!("not a reply");
+        };
+        assert!(id == 4 && result.is_null() && error.is_none());
+
+        let refused = r#"{"id":5,"error":{"kind":"stale","message":"Reopen"}}"#;
+        assert!(
+            matches!(parse(refused), Message::Reply { error: Some(e), .. } if e.kind == "stale")
+        );
+    }
+
+    #[test]
+    fn progress_without_a_maximum_is_indeterminate() {
+        let progress = |progress, maximum| Progress {
+            progress,
+            maximum,
+            ..Default::default()
+        };
+        assert_eq!(progress(5, 0).fraction(), None);
+        assert_eq!(progress(5, 10).fraction(), Some(0.5));
+        assert_eq!(progress(20, 10).fraction(), Some(1.0));
+    }
+}

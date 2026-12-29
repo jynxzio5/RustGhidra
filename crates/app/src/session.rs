@@ -1,0 +1,518 @@
+//! The state every panel shares: the engine, the open project and program, and where we are in it.
+
+use std::{path::PathBuf, rc::Rc};
+
+use engine::{
+    AnalysisResult, EditState, Engine, EngineInfo, Error, Event, Imported, Install, Location,
+    ProgramInfo, Progress, ProjectInfo,
+};
+use futures::StreamExt;
+use gpui::{App, AppContext, Context, Entity, EventEmitter, SharedString, TaskExt};
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+
+pub enum Phase {
+    Starting,
+    Ready(EngineInfo),
+    Failed(SharedString),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Level {
+    Info,
+    Error,
+}
+
+pub enum SessionEvent {
+    ProjectChanged,
+    ProgramOpened,
+    ProgramClosed,
+    /// The program's contents changed; anything on screen may be out of date.
+    ProgramChanged,
+    Navigated,
+    Notice(Level, SharedString),
+}
+
+pub struct Job {
+    pub title: SharedString,
+    pub progress: Progress,
+    pub cancelling: bool,
+}
+
+/// What to open once the engine is up, from the command line.
+#[derive(Default)]
+pub struct StartWith {
+    pub project: Option<PathBuf>,
+    pub program: Option<String>,
+}
+
+pub struct Session {
+    start_with: StartWith,
+    engine: Option<Engine>,
+    pub phase: Phase,
+    pub project: Option<ProjectInfo>,
+    pub program: Option<Rc<ProgramInfo>>,
+    pub edit: EditState,
+    pub job: Option<Job>,
+    history: History,
+}
+
+impl EventEmitter<SessionEvent> for Session {}
+
+type Context_<'a> = Context<'a, Session>;
+
+impl Session {
+    pub fn new(start_with: StartWith, cx: &mut App) -> Entity<Self> {
+        cx.new(|cx| {
+            let mut this = Self {
+                start_with,
+                engine: None,
+                phase: Phase::Starting,
+                project: None,
+                program: None,
+                edit: EditState::default(),
+                job: None,
+                history: History::default(),
+            };
+            this.start(cx);
+            this
+        })
+    }
+
+    fn start(&mut self, cx: &mut Context_) {
+        let log = std::env::temp_dir().join("rustghidra-engine.log");
+        let started = Install::find().and_then(|install| Engine::start(&install, Some(log)));
+        let (engine, mut events) = match started {
+            Ok(started) => started,
+            Err(error) => {
+                self.phase = Phase::Failed(error.to_string().into());
+                return;
+            }
+        };
+        self.engine = Some(engine);
+        cx.spawn(async move |this, cx| {
+            while let Some(event) = events.next().await {
+                if this
+                    .update(cx, |this, cx| this.on_event(event, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn on_event(&mut self, event: Event, cx: &mut Context_) {
+        match event {
+            Event::Ready(info) => {
+                self.phase = Phase::Ready(info);
+                if let Some(project) = self.start_with.project.take() {
+                    self.open_project_at(project, false, false, cx);
+                }
+            }
+            Event::Progress(progress) => {
+                if let Some(job) = &mut self.job {
+                    job.progress = progress;
+                }
+            }
+            Event::ProgramChanged(edit) => {
+                self.edit = edit;
+                cx.emit(SessionEvent::ProgramChanged);
+            }
+            Event::Stopped { code } => {
+                let code = code.map_or("unknown".into(), |code| code.to_string());
+                let log = std::env::temp_dir().join("rustghidra-engine.log");
+                self.phase = Phase::Failed(
+                    format!(
+                        "The engine stopped (exit code {code}). See {}",
+                        log.display()
+                    )
+                    .into(),
+                );
+                self.engine = None;
+                self.job = None;
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn is_ready(&self) -> bool {
+        matches!(self.phase, Phase::Ready(_))
+    }
+
+    /// Whether a new import, analysis or save can start.
+    pub fn is_idle(&self) -> bool {
+        self.is_ready() && self.job.is_none()
+    }
+
+    pub fn request<T: DeserializeOwned>(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> impl Future<Output = engine::Result<T>> + Send + use<T> {
+        let answer = self
+            .engine
+            .as_ref()
+            .map(|engine| engine.request(method, params));
+        async move { answer.ok_or(Error::Stopped)?.await }
+    }
+
+    pub fn shut_down(&mut self) {
+        if let Some(engine) = self.engine.take() {
+            engine.shut_down();
+        }
+    }
+
+    pub fn notice(&self, level: Level, text: impl Into<SharedString>, cx: &mut Context_) {
+        cx.emit(SessionEvent::Notice(level, text.into()));
+    }
+
+    /// Runs a request that can take a while, with progress in the status bar.
+    fn run_job<T: DeserializeOwned + 'static>(
+        &mut self,
+        title: impl Into<SharedString>,
+        method: &'static str,
+        params: Value,
+        cx: &mut Context_,
+        done: impl FnOnce(&mut Self, T, &mut Context_) + 'static,
+    ) {
+        if self.job.is_some() {
+            self.notice(Level::Info, "Wait for the current job to finish", cx);
+            return;
+        }
+        self.job = Some(Job {
+            title: title.into(),
+            progress: Progress::default(),
+            cancelling: false,
+        });
+        cx.notify();
+        let answer = self.request::<T>(method, params);
+        cx.spawn(async move |this, cx| {
+            let answer = answer.await;
+            this.update(cx, |this, cx| {
+                this.job = None;
+                match answer {
+                    Ok(value) => done(this, value, cx),
+                    Err(error) if error.kind() == Some("cancelled") => {
+                        this.notice(Level::Info, "Cancelled", cx);
+                    }
+                    Err(error) => this.notice(Level::Error, error.to_string(), cx),
+                }
+                cx.notify();
+            })
+        })
+        .detach_and_log_err(cx);
+    }
+
+    pub fn cancel_job(&mut self, cx: &mut Context_) {
+        if let (Some(job), Some(engine)) = (&mut self.job, &self.engine) {
+            job.cancelling = true;
+            cx.background_spawn(engine.cancel_job()).detach();
+            cx.notify();
+        }
+    }
+
+    /// Creates or opens a project given the path of its `.gpr` file.
+    pub fn open_project_at(&mut self, path: PathBuf, create: bool, save: bool, cx: &mut Context_) {
+        let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else {
+            return;
+        };
+        let name = name.to_string_lossy();
+        let name = name.strip_suffix(".gpr").unwrap_or(&name).to_string();
+        self.open_project(
+            folder.to_string_lossy().into_owned(),
+            name,
+            create,
+            save,
+            cx,
+        );
+    }
+
+    /// Creates or opens a project. Any open one is closed first; `save` says what to do with edits.
+    fn open_project(
+        &mut self,
+        directory: String,
+        name: String,
+        create: bool,
+        save: bool,
+        cx: &mut Context_,
+    ) {
+        let params = json!({ "directory": directory, "name": name });
+        let method = if create {
+            "project.create"
+        } else {
+            "project.open"
+        };
+        self.run_job(
+            "Closing project",
+            "project.close",
+            json!({ "save": save }),
+            cx,
+            {
+                move |this, _: Value, cx| {
+                    this.program_closed(cx);
+                    this.project = None;
+                    cx.emit(SessionEvent::ProjectChanged);
+                    this.run_job(
+                        "Opening project",
+                        method,
+                        params,
+                        cx,
+                        |this, project, cx| {
+                            this.project = Some(project);
+                            cx.emit(SessionEvent::ProjectChanged);
+                            if let Some(program) = this.start_with.program.take() {
+                                this.open_program(program, false, cx);
+                            }
+                        },
+                    );
+                }
+            },
+        );
+    }
+
+    fn refresh_project(&mut self, cx: &mut Context_) {
+        let files = self.request::<ProjectInfo>("project.files", json!({}));
+        cx.spawn(async move |this, cx| {
+            let project = files.await?;
+            this.update(cx, |this, cx| {
+                this.project = Some(project);
+                cx.emit(SessionEvent::ProjectChanged);
+                cx.notify();
+            })
+        })
+        .detach_and_log_err(cx);
+    }
+
+    /// Imports a file and opens it. `spec` picks a loader when the engine has no clear favorite.
+    pub fn import(
+        &mut self,
+        file: String,
+        spec: Option<engine::LoadSpec>,
+        save: bool,
+        cx: &mut Context_,
+    ) {
+        let mut params = json!({ "file": file });
+        if let Some(spec) = spec {
+            params["loader_class"] = json!(spec.loader_class);
+            params["language"] = json!(spec.language);
+            params["compiler"] = json!(spec.compiler);
+        }
+        self.run_job(
+            "Importing",
+            "import.run",
+            params,
+            cx,
+            move |this, done: Imported, cx| {
+                this.refresh_project(cx);
+                this.open_program(done.path, save, cx);
+            },
+        );
+    }
+
+    pub fn open_program(&mut self, path: String, save: bool, cx: &mut Context_) {
+        let params = json!({ "path": path, "save": save });
+        self.run_job(
+            "Opening program",
+            "program.open",
+            params,
+            cx,
+            |this, info, cx| {
+                this.program_opened(info, cx);
+            },
+        );
+    }
+
+    fn program_opened(&mut self, info: ProgramInfo, cx: &mut Context_) {
+        self.edit = info.edit.clone();
+        let start = info
+            .entry
+            .clone()
+            .or_else(|| info.blocks.first().map(|block| block.start.clone()));
+        self.program = Some(Rc::new(info));
+        self.history = History::default();
+        cx.emit(SessionEvent::ProgramOpened);
+        if let Some(start) = start {
+            self.navigate(start, cx);
+        }
+    }
+
+    fn program_closed(&mut self, cx: &mut Context_) {
+        if self.program.take().is_some() {
+            self.edit = EditState::default();
+            self.history = History::default();
+            cx.emit(SessionEvent::ProgramClosed);
+        }
+    }
+
+    pub fn analyze(&mut self, options: Value, cx: &mut Context_) {
+        let params = json!({ "options": options });
+        self.run_job(
+            "Analyzing",
+            "analysis.run",
+            params,
+            cx,
+            |this, done: AnalysisResult, cx| {
+                this.refresh_program(cx);
+                let text = if done.cancelled {
+                    "Analysis stopped early; results so far are kept"
+                } else {
+                    "Analysis finished"
+                };
+                this.notice(Level::Info, text, cx);
+            },
+        );
+    }
+
+    fn refresh_program(&mut self, cx: &mut Context_) {
+        let info = self.request::<ProgramInfo>("program.info", json!({}));
+        cx.spawn(async move |this, cx| {
+            let info = info.await?;
+            this.update(cx, |this, cx| {
+                this.edit = info.edit.clone();
+                this.program = Some(Rc::new(info));
+                cx.notify();
+            })
+        })
+        .detach_and_log_err(cx);
+    }
+
+    pub fn save(&mut self, cx: &mut Context_) {
+        self.run_job("Saving", "program.save", json!({}), cx, |this, edit, cx| {
+            this.edit = edit;
+            this.notice(Level::Info, "Saved", cx);
+        });
+    }
+
+    /// Makes a small change. The engine announces the new state itself.
+    pub fn edit(&mut self, method: &'static str, params: Value, cx: &mut Context_) {
+        let answer = self.request::<EditState>(method, params);
+        cx.spawn(async move |this, cx| {
+            if let Err(error) = answer.await {
+                this.update(cx, |this, cx| {
+                    this.notice(Level::Error, error.to_string(), cx)
+                })?;
+            }
+            anyhow::Ok(())
+        })
+        .detach_and_log_err(cx);
+    }
+
+    /// The address the cursor is on.
+    pub fn cursor(&self) -> Option<&SharedString> {
+        self.history.current()
+    }
+
+    pub fn navigate(&mut self, address: impl Into<SharedString>, cx: &mut Context_) {
+        if self.program.is_some() && self.history.visit(address.into()) {
+            cx.emit(SessionEvent::Navigated);
+            cx.notify();
+        }
+    }
+
+    pub fn go_to(&mut self, text: String, cx: &mut Context_) {
+        let place = self.request::<Location>("goto", json!({ "text": text }));
+        cx.spawn(async move |this, cx| {
+            let place = place.await;
+            this.update(cx, |this, cx| match place {
+                Ok(place) => this.navigate(place.address, cx),
+                Err(error) => this.notice(Level::Error, error.to_string(), cx),
+            })
+        })
+        .detach_and_log_err(cx);
+    }
+
+    pub fn can_go(&self, direction: Direction) -> bool {
+        self.history.can_go(direction)
+    }
+
+    pub fn go(&mut self, direction: Direction, cx: &mut Context_) {
+        if self.history.go(direction) {
+            cx.emit(SessionEvent::Navigated);
+            cx.notify();
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Direction {
+    Back,
+    Forward,
+}
+
+/// Visited addresses, like a browser's back and forward buttons.
+#[derive(Default)]
+struct History {
+    visited: Vec<SharedString>,
+    index: usize,
+}
+
+impl History {
+    const LONGEST: usize = 500;
+
+    fn current(&self) -> Option<&SharedString> {
+        self.visited.get(self.index)
+    }
+
+    /// Returns whether this is a different place.
+    fn visit(&mut self, address: SharedString) -> bool {
+        if self.current() == Some(&address) {
+            return false;
+        }
+        self.visited.truncate(self.index + 1);
+        self.visited.push(address);
+        if self.visited.len() > Self::LONGEST {
+            self.visited.remove(0);
+        }
+        self.index = self.visited.len() - 1;
+        true
+    }
+
+    fn can_go(&self, direction: Direction) -> bool {
+        match direction {
+            Direction::Back => self.index > 0,
+            Direction::Forward => self.index + 1 < self.visited.len(),
+        }
+    }
+
+    fn go(&mut self, direction: Direction) -> bool {
+        let possible = self.can_go(direction);
+        if possible {
+            match direction {
+                Direction::Back => self.index -= 1,
+                Direction::Forward => self.index += 1,
+            }
+        }
+        possible
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn history_works_like_a_browser() {
+        let mut history = History::default();
+        assert!(history.visit("a".into()));
+        assert!(!history.visit("a".into()));
+        history.visit("b".into());
+        history.visit("c".into());
+        assert!(history.go(Direction::Back) && history.go(Direction::Back));
+        assert!(!history.go(Direction::Back));
+        history.visit("d".into());
+        assert!(!history.can_go(Direction::Forward));
+        assert_eq!(history.visited, ["a", "d"]);
+    }
+
+    #[test]
+    fn history_forgets_the_oldest_places() {
+        let mut history = History::default();
+        for i in 0..History::LONGEST + 10 {
+            history.visit(i.to_string().into());
+        }
+        assert_eq!(history.visited.len(), History::LONGEST);
+        assert_eq!(history.current().unwrap(), "509");
+    }
+}

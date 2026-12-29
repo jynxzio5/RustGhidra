@@ -1,0 +1,32 @@
+[workspace]
+resolver = "3"
+members = ["crates/app", "crates/engine"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+engine = { path = "crates/engine" }
+anyhow = "1"
+gpui = "0.3.0"
+gpui-component = "1.2.0"
+gpui-kit-assets = "1.2.0"
+# Without these two, a Linux build has no way to open a window.
+gpui_platform = { version = "0.3.0", features = ["wayland", "x11"] }
+futures = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+all = "warn"
+
+[profile.dev.package."*"]
+opt-level = 2

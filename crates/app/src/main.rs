@@ -1,0 +1,57 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod actions;
+mod palette;
+mod panels;
+mod scroller;
+mod session;
+mod workspace;
+
+use gpui::{App, AppContext, Bounds, WindowBounds, WindowOptions, px, size};
+use gpui_component::{Root, TitleBar};
+use session::StartWith;
+use workspace::Workspace;
+
+/// Usage: `rustghidra [project.gpr [/program/in/project]]`
+fn main() {
+    let mut arguments = std::env::args_os().skip(1);
+    let start_with = StartWith {
+        project: arguments.next().map(Into::into),
+        program: arguments
+            .next()
+            .map(|path| path.to_string_lossy().into_owned()),
+    };
+    gpui_platform::application()
+        .with_assets(gpui_kit_assets::Assets)
+        .run(move |cx: &mut App| {
+            gpui_component::init(cx);
+            palette::apply(cx);
+            actions::bind_keys(cx);
+            cx.on_window_closed(|cx, _| {
+                if cx.windows().is_empty() {
+                    cx.quit();
+                }
+            })
+            .detach();
+
+            let bounds = Bounds::centered(None, size(px(1500.), px(940.)), cx);
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitleBar::title_bar_options()),
+                window_min_size: Some(size(px(800.), px(500.))),
+                ..Default::default()
+            };
+            let opened = cx.open_window(options, move |window, cx| {
+                let workspace = cx.new(|cx| Workspace::new(start_with, window, cx));
+                cx.new(|cx| Root::new(workspace, window, cx))
+            });
+            cx.spawn(async move |cx| {
+                if let Err(error) = opened.await {
+                    eprintln!("Could not open a window: {error:#}");
+                    cx.update(|cx| cx.quit());
+                }
+            })
+            .detach();
+            cx.activate(true);
+        });
+}
