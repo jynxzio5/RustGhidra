@@ -1,0 +1,20 @@
+<decompilertest>
+<binaryimage arch="x86:LE:32:default:gcc">
+<bytechunk space="ram" offset="0x100000" readonly="true">
+56578b7c241083c9ff31c0f2aef7d129cf89ca89fe8b7c240cc1e902f3a589d1
+83e103f3a48b44240c5f5ec3
+</bytechunk>
+<symbol space="ram" offset="0x100000" name="copy_text"/>
+</binaryimage>
+<script>
+  <com>option readonly on</com>
+  <com>parse line extern char *copy_text(char *to,char *from);</com>
+  <com>lo fu copy_text</com>
+  <com>decompile</com>
+  <com>print C</com>
+  <com>quit</com>
+</script>
+<stringmatch name="the length" min="1" max="1">builtin_strlen\(from\)</stringmatch>
+<stringmatch name="one copy" min="1" max="1">builtin_memcpy\(to,from,\w+ \+ 1\);</stringmatch>
+<stringmatch name="no loop is left" min="0" max="0">while|for \(|do \{</stringmatch>
+</decompilertest>

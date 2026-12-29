@@ -1,0 +1,38 @@
+<decompilertest>
+<binaryimage arch="x86:LE:64:default:gcc">
+<bytechunk space="ram" offset="0x298" readonly="true">
+fe10000009110000141100001f110000281100003a110000311100009b110000
+a9110000b7110000c2110000cd110000da110000ed11000007120000f7110000
+</bytechunk>
+<bytechunk space="ram" offset="0x1360" readonly="true">
+554889e5897dfc8975f8c745f4000000008b45fc83c0ff89c148894de883e806
+7750488b4de8488d050befffff48630c884801c8ffe08b45f883e0048945f4eb
+318b45f883e0088945f4eb268b45f883c8018945f4eb1b6b45f8038945f4eb12
+c745f44d000000eb098b45f883e8098945f48b45f45dc3660f1f840000000000
+554889e548897df08975ec8955e8894de4c745e000000000488b45f0488b0048
+8945d8837dec05760cc745fc01000000e9b4000000eb00488b45d84889c14883
+c10148894dd80fb60083c0bf89c148894dd083e8080f8780000000488b4dd048
+8d056eeeffff48630c884801c8ffe08b45e483e0100b45e08945e0eb678b45e4
+83e0200b45e08945e0eb598b45ec0345e08945e0eb4e8b45e83345e08945e0eb
+438b45e00d000100008945e0eb36488b4dd8488b45f04889088b45e08945fceb
+288b45e0d1e08945e0eb19837de40074088b45e08945fceb10eb09c745fc0000
+0000eb05e94effffff8b45fc5dc3
+</bytechunk>
+<symbol space="ram" offset="0x1360" name="small"/>
+<symbol space="ram" offset="0x13e0" name="mask"/>
+</binaryimage>
+<script>
+  <com>option readonly on</com>
+  <com>lo fu small</com>
+  <com>decompile</com>
+  <com>print C</com>
+  <com>lo fu mask</com>
+  <com>decompile</com>
+  <com>print C</com>
+  <com>quit</com>
+</script>
+<stringmatch name="both switches, compiled without optimization" min="2" max="2">switch\(</stringmatch>
+<stringmatch name="all cases" min="14" max="14">case (0x4)?[1-9]:</stringmatch>
+<stringmatch name="no jump is taken for a call" min="0" max="0">code \*|WARNING</stringmatch>
+<stringmatch name="all parameters" min="1" max="1">mask\(.*param_4\)</stringmatch>
+</decompilertest>

@@ -297,6 +297,16 @@ pub struct TypeAt {
     pub text: String,
 }
 
+/// A number in decompiled code.
+#[derive(Clone, Debug, Deserialize)]
+pub struct NumberAt {
+    pub value: String,
+    /// The name it has. Empty if it has none.
+    pub name: String,
+    /// Names of the same value in the types of the program, and names given to other numbers.
+    pub names: Vec<String>,
+}
+
 #[derive(Clone, Debug, Deserialize)]
 pub struct DefinedString {
     pub address: String,
@@ -454,6 +464,12 @@ pub struct CodeToken {
     pub variable: Option<String>,
     /// The type of that variable.
     pub variable_type: Option<String>,
+    /// Whether that variable stands for something else in another place.
+    #[serde(default)]
+    pub splits: bool,
+    /// Whether this is a number that can have a name.
+    #[serde(default)]
+    pub number: bool,
 }
 
 #[cfg(test)]

@@ -1,0 +1,111 @@
+Show the C code of functions that contain broken instructions.
+
+In packed programs, code and data lie next to each other, so that flow often runs into bytes that are no
+instructions. The original gives up on the whole function at the fifth such place. We go on much longer,
+and then only leave out what has not been looked at yet. Such code also has hundreds of blocks that are
+never reached. They are counted instead of listing them all above the function.
+
+--- a/Ghidra/Features/Decompiler/src/decompile/cpp/architecture.cc
++++ b/Ghidra/Features/Decompiler/src/decompile/cpp/architecture.cc
+@@ -1424,7 +1424,7 @@
+   flowoptions = FlowInfo::error_toomanyinstructions;
+   only_jumptables = false;
+   max_instructions = 100000;
+-  max_baddata = 4;
++  max_baddata = 64;
+   infer_pointers = true;
+   analyze_for_loops = true;
+   readonlypropagate = false;
+--- a/Ghidra/Features/Decompiler/src/decompile/cpp/flow.hh
++++ b/Ghidra/Features/Decompiler/src/decompile/cpp/flow.hh
+@@ -71,7 +71,8 @@
+ 	 toomanyinstructions_present = 0x800, 	///< Indicate the maximum instruction threshold was reached
+ 	 possible_unreachable = 0x1000,	///< Indicate a CALL was converted to a BRANCH and some code may be unreachable
+ 	 flow_forinline = 0x2000,	///< Indicate flow is being generated to in-line (a function)
+-	 record_jumploads = 0x4000	///< Indicate that any jump table recovery should record the table structure
++	 record_jumploads = 0x4000,	///< Indicate that any jump table recovery should record the table structure
++	 toomuchbaddata_present = 0x8000	///< Indicate that there were too many bad instructions, so that no more are read
+  };
+ private:
+   /// \brief A helper function describing the number of bytes in a machine instruction and the starting p-code op
+--- a/Ghidra/Features/Decompiler/src/decompile/cpp/flow.cc
++++ b/Ghidra/Features/Decompiler/src/decompile/cpp/flow.cc
+@@ -80,7 +80,7 @@
+ void FlowInfo::clearProperties(void)
+ 
+ {
+-  flags &= ~((uint4)(unimplemented_present|baddata_present|outofbounds_present));
++  flags &= ~((uint4)(unimplemented_present|baddata_present|outofbounds_present|toomuchbaddata_present));
+   insn_count = 0;
+   baddata_count = 0;
+ }
+@@ -420,6 +420,8 @@
+     pCodeOverride = (const Override::Record *)0;
+ 
+   try {
++    if ((flags & toomuchbaddata_present)!=0)
++      throw BadDataError("Too many bad instructions");
+     step = glb->translate->oneInstruction(emitter,curaddr); // Generate ops for instruction
+   }
+   catch(UnimplError &err) {	// Instruction is unimplemented
+@@ -451,7 +453,8 @@
+       // Add infinite loop instruction
+       step = 1;			// Pretend size 1
+       artificialHalt(curaddr,PcodeOp::badinstruction);
+-      data.warning("Bad instruction - Truncating control flow here",curaddr);
++      if ((flags & toomuchbaddata_present)==0)
++	data.warning("Bad instruction - Truncating control flow here",curaddr);
+       if (!hasBadData()) {
+ 	flags |= baddata_present;
+ 	data.warningHeader("Control flow encountered bad instruction data");
+@@ -542,13 +545,17 @@
+   }
+ }
+ 
+-/// If the count exceeds the maximum allowable, an exception is thrown.
++/// If the count exceeds the maximum allowable, the addresses that are still to be processed are truncated.
+ /// \param errMsg is the error message associated with the current bad data
+ void FlowInfo::countBadData(const string &errMsg)
+ 
+ {
+   if (baddata_count >= glb->max_baddata) {
+-    throw BadDataError("Bad instruction count exceeded:\n    ...\n    "+ errMsg);
++    if ((flags & toomuchbaddata_present)==0) {
++      flags |= toomuchbaddata_present;
++      data.warningHeader("Too many bad instructions: Some flow is truncated");
++    }
++    return;
+   }
+   baddata_count += 1;
+ }
+--- a/Ghidra/Features/Decompiler/src/decompile/cpp/funcdata_block.cc
++++ b/Ghidra/Features/Decompiler/src/decompile/cpp/funcdata_block.cc
+@@ -364,6 +364,7 @@
+ bool Funcdata::removeUnreachableBlocks(bool issuewarning,bool checkexistence)
+ 
+ {
++  const uint4 max_listed = 10;		// Only count the others
+   vector<FlowBlock *> list;
+   uint4 i;
+ 
+@@ -386,7 +387,7 @@
+ 
+   for(i=0;i<list.size();++i) {
+     list[i]->setDead();
+-    if (issuewarning) {
++    if (issuewarning && i < max_listed) {
+       ostringstream s;
+       BlockBasic *bb = (BlockBasic *)list[i];
+       s << "Removing unreachable block (";
+@@ -396,6 +397,11 @@
+       s << ')';
+       warningHeader(s.str());
+     }
++  }
++  if (issuewarning && list.size() > max_listed) {
++    ostringstream s;
++    s << "Removing " << dec << (list.size() - max_listed) << " more unreachable blocks";
++    warningHeader(s.str());
+   }
+   for(i=0;i<list.size();++i) {
+     BlockBasic *bb = (BlockBasic *)list[i];

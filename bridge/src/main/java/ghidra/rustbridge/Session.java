@@ -74,6 +74,10 @@ class Session {
 	private static class BridgeProjectManager extends DefaultProjectManager {
 	}
 
+	/** How many functions stay ready to be shown again, and how large they may be together. */
+	private static final int MOST_SHOWN = 32;
+	private static final long MOST_SHOWN_INSTRUCTIONS = 100_000;
+
 	private final BiConsumer<String, JsonElement> events;
 	private final ScriptTools scripts = new ScriptTools(this);
 	private final PatchTools patches = new PatchTools(this);
@@ -84,6 +88,8 @@ class Session {
 	private volatile Program program;
 	/** Whether unsaved changes are meant to be kept when the front end goes away. */
 	private volatile boolean saveOnExit;
+	/** The state of the program that was put on disk last, while saveOnExit is set. */
+	private volatile long keptModification;
 	private volatile boolean analyzing;
 
 	// Used only on the query lane.
@@ -92,10 +98,14 @@ class Session {
 	private long generation;
 
 	// Used only on the decompile lane.
-	private DecompInterface decompiler;
+	private Decompiler decompiler;
 	private Program decompilerProgram;
 	private long decompilerModification;
 	private DecompileResults lastResults;
+	private long lastModification;
+	/** The functions that were shown last, the newest at the end. */
+	private final Map<Address, Shown> shown = new LinkedHashMap<>(16, 0.75f, true);
+	private Questions questions;
 
 	Session(BiConsumer<String, JsonElement> events) {
 		this.events = events;
@@ -132,6 +142,10 @@ class Session {
 		r.put("bytes.save", job(this::saveBytes));
 		r.put("decompile", new Route(Lane.DECOMPILE, this::decompile));
 		r.put("variable.update", new Route(Lane.DECOMPILE, (p, m) -> updateVariable(p)));
+		r.put("variable.split", new Route(Lane.DECOMPILE, (p, m) -> splitVariable(p)));
+		r.put("number.at", new Route(Lane.DECOMPILE,
+			(p, m) -> Numbers.describe(requireProgram(), numberAt(requireProgram(), p))));
+		r.put("number.name", new Route(Lane.DECOMPILE, (p, m) -> nameNumber(p)));
 		r.put("rename.symbol", query((p, m) -> renameSymbol(p)));
 		r.put("comment.set", query((p, m) -> setComment(p)));
 		r.put("edit.undo", query((p, m) -> undoOrRedo(true)));
@@ -318,15 +332,20 @@ class Session {
 		if (current == null) {
 			return JsonNull.INSTANCE;
 		}
-		if (current.isChanged()) {
+		boolean goesBack = false;
+		if (isUnsaved(current)) {
 			// Never drop edits without being told to.
 			if (!has(p, "save")) {
 				throw new BridgeException("unsaved",
 					current.getDomainFile().getName() + " has unsaved changes");
 			}
 			if (p.get("save").getAsBoolean()) {
-				saveProgram(p, monitor);
+				save(current, monitor);
 			}
+			goesBack = saveOnExit;
+		}
+		else {
+			save(current, monitor);
 		}
 		agents.stop();
 		program = null;
@@ -337,17 +356,60 @@ class Session {
 		if (old != null) {
 			old.dispose();
 		}
-		current.release(this);
+		if (goesBack) {
+			goBackToKept(current, monitor);
+		}
+		else {
+			current.release(this);
+		}
 		return JsonNull.INSTANCE;
 	}
 
+	/** Saves the program. The undo history survives that only if the request says so. */
 	JsonElement saveProgram(JsonObject p, TaskMonitor monitor) throws Exception {
 		Program current = requireProgram();
+		if (has(p, "keep_undo") && p.get("keep_undo").getAsBoolean()) {
+			if (isUnsaved(current)) {
+				keepChanges(monitor);
+			}
+		}
+		else {
+			save(current, monitor);
+		}
+		return editState(current);
+	}
+
+	private void save(Program current, TaskMonitor monitor) throws Exception {
 		if (current.isChanged()) {
 			current.getDomainFile().save(monitor);
 		}
 		saveOnExit = false;
-		return editState(current);
+	}
+
+	/** {@return whether there are edits that would be lost if this process was killed} */
+	private boolean isUnsaved(Program current) {
+		return current.isChanged() &&
+			!(saveOnExit && current.getModificationNumber() == keptModification);
+	}
+
+	/**
+	 * Closes a program without the edits since {@link #keepChanges}. What was kept then is only in
+	 * the recovery data so far, so this opens the program again with that and saves it.
+	 */
+	private void goBackToKept(Program current, TaskMonitor monitor) throws Exception {
+		DomainFile file = current.getDomainFile();
+		// Otherwise closing would delete the recovery data.
+		((ProgramDB) current).getDBHandle().close(true);
+		current.release(this);
+		DomainObject kept = file.getDomainObject(this, true, true, monitor);
+		try {
+			if (kept.isChanged()) {
+				kept.getDomainFile().save(monitor);
+			}
+		}
+		finally {
+			kept.release(this);
+		}
 	}
 
 	/**
@@ -356,9 +418,13 @@ class Session {
 	 */
 	void keepChanges(TaskMonitor monitor) throws Exception {
 		Program current = requireProgram();
-		saveOnExit = true;
-		if (!takeSnapshot(current, monitor)) {
-			saveProgram(new JsonObject(), monitor);
+		long modification = current.getModificationNumber();
+		if (takeSnapshot(current, monitor)) {
+			keptModification = modification;
+			saveOnExit = true;
+		}
+		else {
+			save(current, monitor);
 		}
 	}
 
@@ -378,21 +444,24 @@ class Session {
 		Program current = program;
 		program = null;
 		if (current != null) {
-			if (current.isChanged()) {
-				if (saveOnExit) {
-					try {
-						current.getDomainFile().save(TaskMonitor.DUMMY);
-					}
-					catch (Exception e) {
-						ghidra.util.Msg.error(this, "Could not save changes on exit", e);
-					}
+			boolean unsaved = isUnsaved(current);
+			if (unsaved) {
+				ghidra.util.Msg.warn(this, "Front end left with unsaved changes; not saving them");
+			}
+			try {
+				if (saveOnExit && unsaved) {
+					goBackToKept(current, TaskMonitor.DUMMY);
 				}
 				else {
-					ghidra.util.Msg.warn(this,
-						"Front end left with unsaved changes; not saving them");
+					if (saveOnExit && current.isChanged()) {
+						current.getDomainFile().save(TaskMonitor.DUMMY);
+					}
+					current.release(this);
 				}
 			}
-			current.release(this);
+			catch (Exception e) {
+				ghidra.util.Msg.error(this, "Could not save changes on exit", e);
+			}
 		}
 		if (project != null) {
 			project.close();
@@ -467,9 +536,9 @@ class Session {
 		return first == null ? null : first.toString();
 	}
 
-	static JsonObject editState(Program program) {
+	JsonObject editState(Program program) {
 		JsonObject o = new JsonObject();
-		o.addProperty("changed", program.isChanged());
+		o.addProperty("changed", isUnsaved(program));
 		o.addProperty("can_undo", program.canUndo());
 		o.addProperty("can_redo", program.canRedo());
 		o.addProperty("undo_name", program.getUndoName());
@@ -1045,15 +1114,25 @@ class Session {
 	// Decompiler
 	//==============================================================================================
 
-	private DecompInterface decompilerFor(Program current) throws BridgeException {
-		if (decompiler != null && decompilerProgram != current) {
-			decompiler.dispose();
+	/** A function that was shown, and what its code depends on. */
+	private record Shown(DecompileResults results, Answers answers) {}
+
+	private void forgetOtherPrograms(Program current) {
+		if (decompilerProgram != current) {
+			if (decompiler != null) {
+				decompiler.dispose();
+			}
 			decompiler = null;
+			decompilerProgram = current;
 			lastResults = null;
+			shown.clear();
+			questions = null;
 		}
+	}
+
+	private Decompiler decompilerFor(Program current) throws BridgeException {
 		if (decompiler == null) {
 			decompiler = Decompiling.open(current, true);
-			decompilerProgram = current;
 			decompilerModification = current.getModificationNumber();
 		}
 		else if (decompilerModification != current.getModificationNumber()) {
@@ -1076,13 +1155,22 @@ class Session {
 		if (function == null) {
 			throw new BridgeException("no_function", "No function at " + address);
 		}
-		DecompileResults results = Decompiling.one(decompilerFor(current), function,
-			seconds(p, Decompiling.MOST_SECONDS), monitor);
+		forgetOtherPrograms(current);
+		long modification = current.getModificationNumber();
+		DecompileResults results = shownBefore(current, function);
+		if (results == null) {
+			results = Decompiling.one(decompilerFor(current), function,
+				seconds(p, Decompiling.MOST_SECONDS), monitor);
+		}
 		ClangTokenGroup markup = results.getCCodeMarkup();
 		if (markup == null) {
 			throw new BridgeException("decompiler", results.getErrorMessage());
 		}
+		if (!shown.containsKey(function.getEntryPoint())) {
+			keepShown(function, results, decompiler.answers());
+		}
 		lastResults = results;
+		lastModification = modification;
 
 		JsonArray lines = new JsonArray();
 		for (ClangLine line : DecompilerUtils.toLines(markup)) {
@@ -1104,6 +1192,40 @@ class Session {
 		return o;
 	}
 
+	/** {@return the results from when the function was shown before, if they are still right} */
+	private DecompileResults shownBefore(Program current, Function function) throws IOException {
+		Shown before = shown.get(function.getEntryPoint());
+		if (before == null) {
+			return null;
+		}
+		if (questions == null) {
+			questions = new Questions(current);
+		}
+		if (before.results().getFunction().equals(function) &&
+			questions.areStillTrue(before.answers(), function)) {
+			return before.results();
+		}
+		shown.remove(function.getEntryPoint());
+		return null;
+	}
+
+	private void keepShown(Function function, DecompileResults results, Answers answers) {
+		if (answers == null) {
+			return;
+		}
+		shown.put(function.getEntryPoint(), new Shown(results, answers));
+		long instructions = 0;
+		for (Shown one : shown.values()) {
+			instructions += one.answers().instructions().length;
+		}
+		Iterator<Shown> oldest = shown.values().iterator();
+		while (shown.size() > 1 &&
+			(shown.size() > MOST_SHOWN || instructions > MOST_SHOWN_INSTRUCTIONS)) {
+			instructions -= oldest.next().answers().instructions().length;
+			oldest.remove();
+		}
+	}
+
 	private static JsonObject renderToken(Program program, HighFunction high, ClangToken token) {
 		JsonObject o = new JsonObject();
 		o.addProperty("text", token.getText());
@@ -1118,6 +1240,10 @@ class Session {
 				o.addProperty("target", target.getEntryPoint().toString());
 			}
 		}
+		if (Numbers.of(token) != null) {
+			o.addProperty("number", true);
+			return o;
+		}
 		HighSymbol symbol = high == null ? null : token.getHighSymbol(high);
 		if (symbol != null) {
 			if (symbol.isGlobal()) {
@@ -1128,6 +1254,9 @@ class Session {
 			}
 			else {
 				o.addProperty("variable", symbol.getName());
+				if (Splitting.isPossible(token)) {
+					o.addProperty("splits", true);
+				}
 				if (symbol.getDataType() != null) {
 					o.addProperty("variable_type", symbol.getDataType().getDisplayName());
 				}
@@ -1226,7 +1355,7 @@ class Session {
 	 * A name can belong to a variable that is no longer in the code, for example after a patch. It
 	 * gets another one then, so that nobody has to look for something that is not shown.
 	 */
-	private static String freeName(HighSymbol symbol, String name,
+	static String freeName(HighSymbol symbol, String name,
 			Map<HighSymbol, String> renamed) throws Exception {
 		if (name.equals(renamed.getOrDefault(symbol, symbol.getName())) || symbol.isGlobal()) {
 			return null;
@@ -1297,18 +1426,86 @@ class Session {
 			new SetCommentCmd(address, type, text.isBlank() ? null : text));
 	}
 
+	/** {@return the function that was decompiled last, if it is this one and still the same} */
+	private DecompileResults lastShown(Program current, Address entry) throws BridgeException {
+		DecompileResults results = lastResults;
+		if (results == null || results.getHighFunction() == null ||
+			decompilerProgram != current ||
+			lastModification != current.getModificationNumber() ||
+			!results.getFunction().getEntryPoint().equals(entry)) {
+			throw new BridgeException("stale", "Decompile the function again first");
+		}
+		return results;
+	}
+
+	/** Finds something by its place in the code. */
+	private ClangToken tokenAt(Program current, JsonObject p) throws BridgeException {
+		DecompileResults results =
+			lastShown(current, address(current, string(p, "function")));
+		ClangToken token =
+			Splitting.at(results, p.get("line").getAsInt(), p.get("token").getAsInt());
+		if (token == null || !token.getText().equals(string(p, "text"))) {
+			throw new BridgeException("stale", "Decompile the function again first");
+		}
+		return token;
+	}
+
+	private Varnode numberAt(Program current, JsonObject p) throws BridgeException {
+		ClangToken token = tokenAt(current, p);
+		Varnode number = Numbers.of(token);
+		if (number == null) {
+			throw new BridgeException("rejected", token.getText() + " is not a number");
+		}
+		return number;
+	}
+
+	private JsonElement nameNumber(JsonObject p) throws Exception {
+		Program current = requireEditable();
+		Varnode number = numberAt(current, p);
+		boolean applied = false;
+		int transaction = current.startTransaction("Name Number");
+		try {
+			Numbers.name(lastResults.getHighFunction(), number, string(p, "name").trim());
+			applied = true;
+		}
+		finally {
+			current.endTransaction(transaction, applied);
+		}
+		changed(current);
+		return editState(current);
+	}
+
+	/** Makes one of the things that a variable is used for a variable of its own. */
+	private JsonElement splitVariable(JsonObject p) throws Exception {
+		Program current = requireEditable();
+		ClangToken token = tokenAt(current, p);
+		// This changes the results, so they are of no use afterwards.
+		shown.remove(lastResults.getFunction().getEntryPoint());
+		lastResults = null;
+		String also;
+		boolean applied = false;
+		int transaction = current.startTransaction("Split Variable");
+		try {
+			also = Splitting.split(token, string(p, "name").trim(), null, new HashMap<>());
+			applied = true;
+		}
+		finally {
+			current.endTransaction(transaction, applied);
+		}
+		changed(current);
+		JsonObject o = editState(current);
+		if (also != null) {
+			o.addProperty("message", also);
+		}
+		return o;
+	}
+
 	/** Gives a local variable or parameter a new name, a new type, or both. */
 	private JsonElement updateVariable(JsonObject p) throws Exception {
 		Program current = requireEditable();
 		Address entry = address(current, string(p, "function"));
 		String from = string(p, "variable");
-		DecompileResults results = lastResults;
-		if (results == null || results.getHighFunction() == null ||
-			decompilerProgram != current ||
-			decompilerModification != current.getModificationNumber() ||
-			!results.getFunction().getEntryPoint().equals(entry)) {
-			throw new BridgeException("stale", "Decompile the function again first");
-		}
+		DecompileResults results = lastShown(current, entry);
 		HighSymbol target = null;
 		Iterator<HighSymbol> symbols =
 			results.getHighFunction().getLocalSymbolMap().getSymbols();

@@ -1,0 +1,16 @@
+Return all of a stack variable that is changed in the middle.
+
+When a function writes only a part of the register for its result, the rest can be a leftover that does
+not matter, and the decompiler cuts it off. It did the same to variables on the stack.
+
+--- a/Ghidra/Features/Decompiler/src/decompile/cpp/ruleaction.cc
++++ b/Ghidra/Features/Decompiler/src/decompile/cpp/ruleaction.cc
+@@ -10570,6 +10570,8 @@
+ 	  }
+ 	  break;
+ 	case CPUI_RETURN:
++	  // A variable on the stack only gets into the register for the result if all of it is read
++	  if (op->getOut()->getSpace()->getType() == IPTR_SPACEBASE) break;
+ 	  if (!data.getFuncProto().isOutputLocked()) {
+ 	    if (data.getFuncProto().setReturnBytesConsumed(op->getIn(1)->getSize()))
+ 	      count += 1;

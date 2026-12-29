@@ -1,0 +1,26 @@
+<decompilertest>
+<binaryimage arch="x86:LE:64:default:gcc">
+<bytechunk space="ram" offset="0x100000" readonly="true">
+897c24fcc64424fd078b4424fcc3cccc89f8b005c3cccccccccccccccccccccc
+8a07c3
+</bytechunk>
+<symbol space="ram" offset="0x100000" name="second_byte"/>
+<symbol space="ram" offset="0x100010" name="low_byte"/>
+<symbol space="ram" offset="0x100020" name="only_low_byte"/>
+</binaryimage>
+<script>
+  <com>option readonly on</com>
+  <com>lo fu second_byte</com>
+  <com>decompile</com>
+  <com>print C</com>
+  <com>lo fu low_byte</com>
+  <com>decompile</com>
+  <com>print C</com>
+  <com>lo fu only_low_byte</com>
+  <com>decompile</com>
+  <com>print C</com>
+  <com>quit</com>
+</script>
+<stringmatch name="all four bytes" min="1" max="1">^xunknown4 second_byte\(xunknown4 param_1\)</stringmatch>
+<stringmatch name="one byte" min="1" max="1">^xunknown1 only_low_byte\(</stringmatch>
+</decompilertest>

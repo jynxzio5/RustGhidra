@@ -11,15 +11,19 @@ use gpui::{
     UniformListScrollHandle, Window, div, prelude::FluentBuilder, px, uniform_list,
 };
 use gpui_component::{
-    ActiveTheme, Sizable, StyledExt, button::Button, h_flex, menu::ContextMenuExt,
+    ActiveTheme, Icon, IconName, Sizable, StyledExt, button::Button, h_flex, menu::ContextMenuExt,
 };
+use serde::Serialize;
 use serde_json::json;
 
 use super::{ROW_HEIGHT, dock_panel, empty, listing::mono};
 use crate::{
-    actions::{CopyAddress, Rename, SetType, ShowReferences},
+    actions::{
+        CopyAddress, FoldAll, Rename, SetType, ShowReferences, SplitVariable, ToggleFold, UnfoldAll,
+    },
+    folding::Folding,
     palette::Palette,
-    session::{Session, SessionEvent},
+    session::{NewName, Renamed, Session, SessionEvent},
 };
 
 /// How long a function may take before the panel asks whether to go on, in seconds.
@@ -28,6 +32,15 @@ const MOST_PATIENCE: u32 = 3600;
 /// Code that is about to be replaced stays this long, so that quick changes do not flicker.
 const KEEP_OLD: Duration = Duration::from_millis(700);
 
+/// Where something is in the code of a function.
+#[derive(Clone, PartialEq, Serialize)]
+pub struct Place {
+    function: String,
+    line: usize,
+    token: usize,
+    text: String,
+}
+
 /// What a rename or a new type in this panel would apply to.
 #[derive(Clone, PartialEq)]
 pub enum Target {
@@ -35,11 +48,14 @@ pub enum Target {
         function: String,
         name: String,
         data_type: String,
+        /// Known if the variable stands for something else in another place.
+        splits_at: Option<Place>,
     },
     Symbol {
         address: String,
         name: String,
     },
+    Number(Place),
 }
 
 pub struct DecompilerPanel {
@@ -47,6 +63,9 @@ pub struct DecompilerPanel {
     focus: FocusHandle,
     scroll: UniformListScrollHandle,
     code: Option<Rc<Decompiled>>,
+    folding: Folding,
+    /// The line of the last click.
+    line: Option<usize>,
     message: Option<SharedString>,
     working: Option<Working>,
     /// Functions that took too long, by address. Moving around in one does not start over.
@@ -89,6 +108,7 @@ impl DecompilerPanel {
         cx.subscribe(&session, |this, _, event, cx| match event {
             SessionEvent::Navigated => this.follow_cursor(false, cx),
             SessionEvent::ProgramChanged => this.follow_cursor(true, cx),
+            SessionEvent::Renamed(new) => this.show_new_name(new, cx),
             SessionEvent::ProgramOpened | SessionEvent::ProgramClosed => {
                 this.locate = None;
                 this.load = None;
@@ -103,6 +123,8 @@ impl DecompilerPanel {
             focus: cx.focus_handle(),
             scroll: UniformListScrollHandle::new(),
             code: None,
+            folding: Folding::default(),
+            line: None,
             message: None,
             working: None,
             given_up: HashMap::new(),
@@ -226,8 +248,10 @@ impl DecompilerPanel {
                 self.working = None;
                 self.shows_given_up = None;
                 self.message = None;
+                self.folding.update(&code.lines, same);
                 self.code = Some(Rc::new(code));
                 if !same {
+                    self.line = None;
                     self.selected = None;
                     self.target = None;
                     self.scroll.scroll_to_item(0, ScrollStrategy::Top);
@@ -240,6 +264,37 @@ impl DecompilerPanel {
                 self.give_up(function, reason, seconds.saturating_mul(10), cx);
             }
             Err(error) => self.show_message(Some(error.to_string().into()), cx),
+        }
+        cx.notify();
+    }
+
+    /// Shows a new name at once. The function is decompiled again, but that can take a while.
+    fn show_new_name(&mut self, new: &NewName, cx: &mut Context<Self>) {
+        let Some(code) = &mut self.code else { return };
+        if matches!(&new.what, Renamed::VariableOf(function) if *function != code.address) {
+            return;
+        }
+        for token in Rc::make_mut(code)
+            .lines
+            .iter_mut()
+            .flat_map(|line| &mut line.tokens)
+        {
+            let is_it = match &new.what {
+                Renamed::VariableOf(_) => token.variable.as_ref() == Some(&new.was),
+                Renamed::At(address) => token.target.as_ref() == Some(address),
+            };
+            if is_it && token.text == new.was {
+                token.text.clone_from(&new.name);
+            }
+            if is_it && token.variable.is_some() {
+                token.variable = Some(new.name.clone());
+            }
+        }
+        if let Some(Target::Variable { name, .. } | Target::Symbol { name, .. }) = &mut self.target
+            && *name == new.was
+        {
+            name.clone_from(&new.name);
+            self.selected = Some(new.name.clone().into());
         }
         cx.notify();
     }
@@ -277,10 +332,31 @@ impl DecompilerPanel {
         }
     }
 
-    fn reveal_cursor(&self, cx: &Context<Self>) {
-        if let Some(address) = self.session.read(cx).cursor() {
-            self.reveal(address);
+    fn reveal_cursor(&mut self, cx: &Context<Self>) {
+        if let Some(address) = self.session.read(cx).cursor().cloned() {
+            self.reveal(&address);
         }
+    }
+
+    fn stop_button(&self, cx: &mut Context<Self>) -> Button {
+        Button::new("stop-decompiling")
+            .label("Stop")
+            .on_click(cx.listener(|this, _, _, cx| this.stop(cx)))
+    }
+
+    /// Says that the code on screen is being decompiled again, if that takes a while.
+    fn render_update(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let seconds = self.working.as_ref()?.since.elapsed().as_secs();
+        let text = format!("Decompiling again after a change: {seconds} s");
+        Some(
+            h_flex()
+                .px_2()
+                .py_1()
+                .gap_3()
+                .text_color(cx.theme().muted_foreground)
+                .child(text)
+                .child(self.stop_button(cx).xsmall().outline()),
+        )
     }
 
     /// What there is to say while there is no code to show.
@@ -296,10 +372,7 @@ impl DecompilerPanel {
                 thousands(working.function.size),
                 elapsed.as_secs(),
             );
-            let stop = Button::new("stop-decompiling")
-                .label("Stop")
-                .on_click(cx.listener(|this, _, _, cx| this.stop(cx)));
-            (text.into(), stop)
+            (text.into(), self.stop_button(cx))
         } else if let Some(function) = &self.shows_given_up
             && let Some(given_up) = self.given_up.get(&function.address)
         {
@@ -333,28 +406,55 @@ impl DecompilerPanel {
     }
 
     /// Scrolls to the line that came from an address, if there is one.
-    fn reveal(&self, address: &str) {
+    fn reveal(&mut self, address: &str) {
         let Some(code) = &self.code else { return };
         if code.address == address {
             return;
         }
-        if let Some(line) = code.lines.iter().position(|line| line_is_at(line, address)) {
-            self.scroll.scroll_to_item(line, ScrollStrategy::Center);
+        let is_there = |line: &usize| line_is_at(&code.lines[*line], address);
+        // Nothing has to be unfolded if one of the lines that are shown is from there too.
+        let shown = self.folding.rows().iter().copied().find(is_there);
+        let Some(line) = shown.or_else(|| (0..code.lines.len()).find(is_there)) else {
+            return;
+        };
+        self.folding.show(line);
+        if let Some(row) = self.folding.row_of(line) {
+            self.scroll.scroll_to_item(row, ScrollStrategy::Center);
         }
     }
 
-    fn click(&mut self, token: &CodeToken, follow: bool, cx: &mut Context<Self>) {
+    fn toggle_fold(&mut self, line: usize, cx: &mut Context<Self>) {
+        self.folding.toggle(line);
+        cx.notify();
+    }
+
+    fn click(
+        &mut self,
+        (line, position): (usize, usize),
+        token: &CodeToken,
+        follow: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.line = Some(line);
         self.selected = Some(token.text.clone().into());
+        let place = self.code.as_ref().map(|code| Place {
+            function: code.address.clone(),
+            line,
+            token: position,
+            text: token.text.clone(),
+        });
         self.target = match (&token.variable, &token.target, &self.code) {
             (Some(name), _, Some(code)) => Some(Target::Variable {
                 function: code.address.clone(),
                 name: name.clone(),
                 data_type: token.variable_type.clone().unwrap_or_default(),
+                splits_at: place.filter(|_| token.splits),
             }),
             (None, Some(address), _) => Some(Target::Symbol {
                 address: address.clone(),
                 name: token.text.clone(),
             }),
+            (None, None, _) if token.number => place.map(Target::Number),
             _ => None,
         };
         let destination = if follow {
@@ -389,6 +489,7 @@ impl DecompilerPanel {
                     .text_color(colors.bytes)
                     .child((index + 1).to_string()),
             )
+            .child(self.render_fold(index, cx))
             .child(" ".repeat(line.indent))
             .children(line.tokens.iter().enumerate().map(|(position, token)| {
                 let text = div()
@@ -413,7 +514,8 @@ impl DecompilerPanel {
                             let clicked = clicked.clone();
                             move |this, event: &MouseDownEvent, window, cx| {
                                 window.focus(&this.focus, cx);
-                                this.click(&clicked, event.click_count == 2, cx);
+                                let place = (index, position);
+                                this.click(place, &clicked, event.click_count == 2, cx);
                             }
                         }),
                     )
@@ -421,11 +523,44 @@ impl DecompilerPanel {
                         MouseButton::Right,
                         cx.listener(move |this, _: &MouseDownEvent, window, cx| {
                             window.focus(&this.focus, cx);
-                            this.click(&clicked, false, cx);
+                            this.click((index, position), &clicked, false, cx);
                         }),
                     )
                     .into_any_element()
             }))
+            .when(self.folding.is_folded(index), |row| {
+                let hidden = match self.folding.inside(index) {
+                    Some(1) => " … 1 line".to_string(),
+                    lines => format!(" … {} lines", lines.unwrap_or_default()),
+                };
+                row.child(div().text_color(colors.bytes).child(hidden))
+            })
+            .into_any_element()
+    }
+
+    /// The arrow next to a line that begins a block.
+    fn render_fold(&self, line: usize, cx: &mut Context<Self>) -> AnyElement {
+        let space = div().w(px(18.)).flex_none();
+        if self.folding.inside(line).is_none() {
+            return space.into_any_element();
+        }
+        let icon = if self.folding.is_folded(line) {
+            IconName::ChevronRight
+        } else {
+            IconName::ChevronDown
+        };
+        space
+            .id(SharedString::from(format!("fold-{line}")))
+            .cursor_pointer()
+            .text_color(cx.theme().muted_foreground)
+            .child(Icon::new(icon).xsmall())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                    window.focus(&this.focus, cx);
+                    this.toggle_fold(line, cx);
+                }),
+            )
             .into_any_element()
     }
 }
@@ -456,34 +591,33 @@ fn is_name(text: &str) -> bool {
 
 impl Render for DecompilerPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // Old code says nothing about a function that takes a while.
-        let waits = self
+        let slow = self
             .working
             .as_ref()
-            .is_some_and(|w| w.since.elapsed() >= KEEP_OLD);
+            .filter(|working| working.since.elapsed() >= KEEP_OLD);
+        // Old code says nothing about another function, but it helps with a new state of this one.
+        let updates = slow.is_some_and(|working| {
+            self.code
+                .as_ref()
+                .is_some_and(|code| code.address == working.function.address)
+        });
+        let waits = slow.is_some() && !updates;
         let content = match self.code.as_ref().filter(|_| !waits) {
             None => self.render_state(cx),
             Some(code) => {
-                let widest = code
-                    .lines
-                    .iter()
-                    .enumerate()
-                    .max_by_key(|(_, line)| {
-                        line.indent + line.tokens.iter().map(|t| t.text.len()).sum::<usize>()
-                    })
-                    .map(|(index, _)| index);
                 let code = code.clone();
                 uniform_list(
                     "code",
-                    code.lines.len(),
+                    self.folding.rows().len(),
                     cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
                         range
-                            .map(|index| this.render_line(index, &code.lines[index], cx))
+                            .filter_map(|row| this.folding.rows().get(row).copied())
+                            .map(|line| this.render_line(line, &code.lines[line], cx))
                             .collect::<Vec<_>>()
                     }),
                 )
                 .track_scroll(&self.scroll)
-                .with_width_from_item(widest)
+                .with_width_from_item(self.folding.widest())
                 .with_horizontal_sizing_behavior(gpui::ListHorizontalSizingBehavior::Unconstrained)
                 .size_full()
                 .into_any_element()
@@ -491,6 +625,7 @@ impl Render for DecompilerPanel {
         };
         let warning = self.code.as_ref().filter(|_| !waits);
         let warning = warning.and_then(|code| code.warning.clone());
+        let panel = cx.entity();
         div()
             .id("decompiler")
             .key_context("Decompiler")
@@ -499,6 +634,20 @@ impl Render for DecompilerPanel {
             .v_flex()
             .font_family(mono(cx))
             .text_size(px(13.))
+            .on_action(cx.listener(|this, _: &ToggleFold, _, cx| {
+                if let Some(line) = this.line {
+                    this.toggle_fold(line, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &FoldAll, _, cx| {
+                this.folding.fold_all();
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &UnfoldAll, _, cx| {
+                this.folding.unfold_all();
+                cx.notify();
+            }))
+            .children(updates.then(|| self.render_update(cx)).flatten())
             .children(warning.filter(|text| !text.trim().is_empty()).map(|text| {
                 div()
                     .px_2()
@@ -510,15 +659,31 @@ impl Render for DecompilerPanel {
                 div()
                     .flex_1()
                     .min_h_0()
-                    .when(self.working.is_some() && !waits, |d| d.opacity(0.6))
+                    .when(self.working.is_some() && slow.is_none(), |d| d.opacity(0.6))
                     .child(content),
             )
-            .context_menu(|menu, _, _| {
+            .context_menu(move |menu, _, cx| {
+                let splits = matches!(
+                    panel.read(cx).target(),
+                    Some(Target::Variable {
+                        splits_at: Some(_),
+                        ..
+                    })
+                );
                 menu.menu("Rename", Box::new(Rename))
                     .menu("Set type or signature", Box::new(SetType))
+                    .menu_with_enable(
+                        "Make this a separate variable",
+                        Box::new(SplitVariable),
+                        splits,
+                    )
                     .separator()
                     .menu("Show references", Box::new(ShowReferences))
                     .menu("Copy address", Box::new(CopyAddress))
+                    .separator()
+                    .menu("Fold or unfold this block", Box::new(ToggleFold))
+                    .menu("Fold all blocks", Box::new(FoldAll))
+                    .menu("Unfold all blocks", Box::new(UnfoldAll))
             })
     }
 }

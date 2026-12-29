@@ -1,0 +1,50 @@
+<decompilertest>
+<binaryimage arch="x86:LE:64:default:gcc">
+<bytechunk space="ram" offset="0x100000" readonly="true">
+48c7c0ffffffff48ffc0803c070075f7c3cccccccccccccccccccccccccccccc
+4889f88a0848ffc084c975f7488d57014829d0c3cccccccccccccccccccccccc
+31c0b920000000f348abc3cccccccccc4883ec484889fe4889e7b908000000f3
+48a5488b4424104883c448c3cccccccc4889d14889f04889fe4829c6f3a4c3cc
+b878563412b908000000f3abc3
+</bytechunk>
+<symbol space="ram" offset="0x100000" name="length_by_index"/>
+<symbol space="ram" offset="0x100020" name="length_by_pointer"/>
+<symbol space="ram" offset="0x100040" name="clear"/>
+<symbol space="ram" offset="0x100050" name="copy_to_stack"/>
+<symbol space="ram" offset="0x100070" name="repeat_pattern"/>
+<symbol space="ram" offset="0x100080" name="fill_words"/>
+</binaryimage>
+<script>
+  <com>option readonly on</com>
+  <com>parse line extern int8 length_by_index(char *text);</com>
+  <com>parse line extern int8 length_by_pointer(char *text);</com>
+  <com>parse line extern void clear(int8 *to);</com>
+  <com>parse line extern int8 copy_to_stack(int8 *from);</com>
+  <com>parse line extern void repeat_pattern(char *to,int8 distance,int8 count);</com>
+  <com>parse line extern void fill_words(int4 *to);</com>
+  <com>lo fu length_by_index</com>
+  <com>decompile</com>
+  <com>print C</com>
+  <com>lo fu length_by_pointer</com>
+  <com>decompile</com>
+  <com>print C</com>
+  <com>lo fu clear</com>
+  <com>decompile</com>
+  <com>print C</com>
+  <com>lo fu copy_to_stack</com>
+  <com>decompile</com>
+  <com>print C</com>
+  <com>lo fu repeat_pattern</com>
+  <com>decompile</com>
+  <com>print C</com>
+  <com>lo fu fill_words</com>
+  <com>decompile</com>
+  <com>print C</com>
+  <com>quit</com>
+</script>
+<stringmatch name="both lengths" min="2" max="2">= builtin_strlen\(text\);</stringmatch>
+<stringmatch name="the whole area is cleared" min="1" max="1">builtin_memset\(to,0,0x100\);</stringmatch>
+<stringmatch name="the array is copied" min="1" max="1">builtin_memcpy\(\w+,from,0x40\);</stringmatch>
+<stringmatch name="a copy that reads what it wrote stays a loop, and so do words that are not the same byte" min="2" max="2">for \(|while|do \{</stringmatch>
+<stringmatch name="nothing else became a call" min="4" max="4">builtin_</stringmatch>
+</decompilertest>

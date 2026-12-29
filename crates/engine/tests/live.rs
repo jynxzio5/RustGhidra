@@ -346,8 +346,8 @@ fn types_survive_editing() {
         let at = json!({ "address": function.address });
         let signature = async || -> TypeAt { engine.request("type.at", at.clone()).await.unwrap() };
         assert!(signature().await.function);
-        let params =
-            json!({ "address": function.address, "text": "int start_here(node *head, flags how)" });
+        let text = "int start_here(const struct node *head, enum flags how)";
+        let params = json!({ "address": function.address, "text": text });
         let _: EditState = engine.request("type.apply", params).await.unwrap();
         assert_eq!(
             signature().await.text,
@@ -698,5 +698,107 @@ fn scripts_run_and_leave_nothing_half_done() {
         let known = json!({ "script": known.path });
         let read: Script = engine.request("script.source", known).await.unwrap();
         assert!(read.source.contains("extends GhidraScript"));
+    });
+}
+
+fn tokens(code: &Decompiled) -> impl Iterator<Item = (usize, usize, &CodeToken)> {
+    code.lines.iter().enumerate().flat_map(|(line, content)| {
+        let tokens = content.tokens.iter().enumerate();
+        tokens.map(move |(position, token)| (line, position, token))
+    })
+}
+
+fn place(code: &Decompiled, (line, token, found): (usize, usize, &CodeToken)) -> Value {
+    json!({ "function": code.address, "line": line, "token": token, "text": found.text })
+}
+
+/// Names numbers, splits variables, and saves in between.
+#[test]
+#[ignore = "needs a built engine"]
+fn code_can_be_cleaned_up_and_saved() {
+    let folder = TempFolder::new("clean");
+    let sample = env::var("RUSTGHIDRA_SAMPLE").expect("RUSTGHIDRA_SAMPLE");
+    let (engine, _events) = Engine::start(&Install::find().unwrap(), None).unwrap();
+
+    block_on(async {
+        let project = json!({ "directory": folder.0, "name": "clean" });
+        let _: ProjectInfo = engine.request("project.create", project).await.unwrap();
+        let file = json!({ "file": sample });
+        let imported: Imported = engine.request("import.run", file).await.unwrap();
+        let open = json!({ "path": imported.path });
+        let _: ProgramInfo = engine.request("program.open", open.clone()).await.unwrap();
+        let _: AnalysisResult = engine.request("analysis.run", json!({})).await.unwrap();
+        let functions: Rows<Function> = engine.request("functions", json!({})).await.unwrap();
+        let decompile = async |address: &str| -> Decompiled {
+            let at = json!({ "address": address });
+            engine.request("decompile", at).await.unwrap()
+        };
+        let named = |code: &Decompiled, name: &str| tokens(code).any(|(.., t)| t.text == name);
+
+        let (mut with_number, mut with_split, mut tried) = (None, None, 0);
+        for function in functions.rows.iter().filter(|f| !f.thunk) {
+            let code = decompile(&function.address).await;
+            if with_number.is_none() && tokens(&code).any(|(.., t)| t.number) {
+                with_number = Some(code.address.clone());
+            }
+            if with_split.is_none() && tokens(&code).any(|(.., t)| t.splits) {
+                with_split = Some(code.address.clone());
+            }
+            tried += tokens(&code)
+                .filter(|(.., t)| t.color == TokenColor::Comment && t.text.contains("__try until"))
+                .count();
+        }
+        // The six blocks of whoami.exe are only found by looking at its exception table.
+        assert!(!cfg!(windows) || tried > 0);
+
+        let with_number = with_number.unwrap();
+        let code = decompile(&with_number).await;
+        let number = tokens(&code).find(|(.., t)| t.number).unwrap();
+        let mut at = place(&code, number);
+        let now: NumberAt = engine.request("number.at", at.clone()).await.unwrap();
+        assert!(!now.value.is_empty() && now.name.is_empty());
+        at["name"] = json!("MOST_OF_THEM");
+        let _: EditState = engine.request("number.name", at.clone()).await.unwrap();
+        // It is about code that was replaced.
+        let late = engine.request::<EditState>("number.name", at).await;
+        assert_eq!(late.unwrap_err().kind(), Some("stale"));
+        let code = decompile(&with_number).await;
+        let name = tokens(&code).find(|(.., t)| t.text == "MOST_OF_THEM");
+        let mut at = place(&code, name.unwrap());
+        let now: NumberAt = engine.request("number.at", at.clone()).await.unwrap();
+        assert_eq!(now.name, "MOST_OF_THEM");
+        at["name"] = json!("");
+        let _: EditState = engine.request("number.name", at).await.unwrap();
+        assert!(!named(&decompile(&with_number).await, "MOST_OF_THEM"));
+
+        if let Some(address) = &with_split {
+            let code = decompile(address).await;
+            let variable = tokens(&code).find(|(.., t)| t.splits).unwrap();
+            let mut at = place(&code, variable);
+            at["name"] = json!("only_here");
+            let _: EditState = engine.request("variable.split", at).await.unwrap();
+            assert!(named(&decompile(address).await, "only_here"));
+            let _: EditState = engine.request("edit.undo", json!({})).await.unwrap();
+            assert!(!named(&decompile(address).await, "only_here"));
+        }
+
+        // Saving keeps what can be undone, and closing without saving goes back to that state.
+        let rename = async |name: &str| -> EditState {
+            let params = json!({ "address": with_number, "name": name });
+            engine.request("rename.symbol", params).await.unwrap()
+        };
+        assert!(rename("saved_name").await.changed);
+        let keep = json!({ "keep_undo": true });
+        let saved: EditState = engine.request("program.save", keep).await.unwrap();
+        assert!(!saved.changed && saved.can_undo);
+        assert!(rename("lost_name").await.changed);
+        let state: EditState = engine.request("edit.undo", json!({})).await.unwrap();
+        assert!(state.can_undo && state.can_redo);
+        assert!(rename("lost_name").await.changed);
+        let drop = json!({ "save": false });
+        let _: Value = engine.request("program.close", drop).await.unwrap();
+        let _: ProgramInfo = engine.request("program.open", open).await.unwrap();
+        assert_eq!(decompile(&with_number).await.name, "saved_name");
+        engine.shut_down();
     });
 }

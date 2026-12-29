@@ -8,7 +8,8 @@ use std::{
 };
 
 use engine::{
-    AnalysisOption, DataItem, ListingPage, LoadSpec, Patchable, RowKind, Script, TypeAt, TypeSource,
+    AnalysisOption, DataItem, ListingPage, LoadSpec, NumberAt, Patchable, RowKind, Script, TypeAt,
+    TypeSource,
 };
 use gpui::{
     App, AppContext, ClipboardItem, Context, Entity, FocusHandle, Focusable, Image, ImageFormat,
@@ -35,7 +36,7 @@ use crate::{
         DecompilerPanel, GraphPanel, HexPanel, ListingPanel, OutputPanel, ProjectPanel, TableKind,
         TablePanel, Target,
     },
-    session::{Direction, Level, Phase, Session, SessionEvent, StartWith},
+    session::{Direction, Level, NewName, Phase, Renamed, Session, SessionEvent, StartWith},
 };
 
 /// Twice as large as it is shown, for screens with a high resolution.
@@ -232,18 +233,18 @@ impl Workspace {
             return true;
         }
         self.with_edits_settled(window, cx, |this, save, window, cx| {
-            if !save {
-                this.finish_closing(window, cx);
-                return;
-            }
-            let saved = this
-                .session
-                .read(cx)
-                .request::<Value>("program.save", json!({}));
+            let session = this.session.read(cx);
+            let settled = if save {
+                session.request::<Value>("program.save", json!({}))
+            } else {
+                // Goes back to the last save, which is not in the program's own file yet.
+                session.request::<Value>("program.close", json!({ "save": false }))
+            };
             cx.spawn_in(window, async move |this, cx| {
-                let saved = saved.await;
-                this.update_in(cx, |this, window, cx| match saved {
+                let settled = settled.await;
+                this.update_in(cx, |this, window, cx| match settled {
                     Ok(_) => this.finish_closing(window, cx),
+                    Err(_) if !save => this.finish_closing(window, cx),
                     // Keep the window, and the edits, if they could not be written.
                     Err(error) => this.session.update(cx, |session, cx| {
                         session.notice(Level::Error, format!("Not saved: {error}"), cx);
@@ -390,12 +391,36 @@ impl Workspace {
                     });
                 }
                 Some(Target::Symbol { address, name }) => {
-                    Question::new("Rename symbol", name).ask(session, window, cx, move |new| {
-                        ("rename.symbol", json!({ "address": address, "name": new }))
+                    let question = Question::new("Rename symbol", name.clone());
+                    question.ask(session, window, cx, move |new| {
+                        let params = json!({ "address": address, "was": name, "name": new });
+                        ("rename.symbol", params)
+                    });
+                }
+                Some(Target::Number(place)) => {
+                    let place = json!(place);
+                    let now = session
+                        .read(cx)
+                        .request::<NumberAt>("number.at", place.clone());
+                    self.when_known(now, window, cx, move |now, window, cx| {
+                        let hint = if now.names.is_empty() {
+                            "You can also write the number itself in another way: 64, 0x40 or '@'"
+                                .to_string()
+                        } else {
+                            format!("Known names for it: {}", now.names.join(", "))
+                        };
+                        Question::new(format!("Name for {}", now.value), now.name)
+                            .hint(hint)
+                            .ask(session, window, cx, move |name| {
+                                let mut params = place.clone();
+                                params["name"] = name.into();
+                                ("number.name", params)
+                            });
                     });
                 }
                 None => session.update(cx, |session, cx| {
-                    session.notice(Level::Info, "Click a name in the decompiler first", cx);
+                    let hint = "Click a name or a number in the decompiler first";
+                    session.notice(Level::Info, hint, cx);
                 }),
             }
             return;
@@ -421,6 +446,33 @@ impl Workspace {
         });
     }
 
+    /// Makes one of the things that a variable is used for a variable of its own.
+    fn split_variable(&mut self, _: &SplitVariable, window: &mut Window, cx: &mut Context<Self>) {
+        let session = self.session.clone();
+        match self.decompiler.read(cx).target().cloned() {
+            Some(Target::Variable {
+                name,
+                splits_at: Some(place),
+                ..
+            }) => Question::new(format!("Name for what {name} is here"), String::new())
+                .hint("In other places, the same variable stands for something else")
+                .ask(session, window, cx, move |new| {
+                    let mut params = json!(place);
+                    params["name"] = new.into();
+                    ("variable.split", params)
+                }),
+            target => session.update(cx, |session, cx| {
+                let hint = match target {
+                    Some(Target::Variable { name, .. }) => {
+                        format!("{name} is the same thing everywhere, so it cannot be split")
+                    }
+                    _ => "Click a variable in the decompiler first".to_string(),
+                };
+                session.notice(Level::Info, hint, cx);
+            }),
+        }
+    }
+
     /// Sets the type of a variable or of data, or the signature of a function.
     fn set_type(&mut self, _: &SetType, window: &mut Window, cx: &mut Context<Self>) {
         let session = self.session.clone();
@@ -435,6 +487,7 @@ impl Workspace {
                 function,
                 name,
                 data_type,
+                ..
             }) => {
                 let question = Question::new(format!("Type of {name}"), data_type);
                 question.ask(session, window, cx, move |text| {
@@ -444,7 +497,7 @@ impl Workspace {
                 return;
             }
             Some(Target::Symbol { address, .. }) => Some(SharedString::from(address)),
-            None => session.read(cx).cursor().cloned(),
+            Some(Target::Number(_)) | None => session.read(cx).cursor().cloned(),
         };
         let Some(address) = address else { return };
         let params = json!({ "address": address });
@@ -531,10 +584,27 @@ impl Workspace {
     }
 
     fn run_script(&mut self, action: &RunScript, window: &mut Window, cx: &mut Context<Self>) {
+        self.run_script_called(&action.0, true, window, cx);
+    }
+
+    /// Gives virtual calls the names of their functions, if the program says what its classes are.
+    fn recover_classes(&mut self, _: &RecoverClasses, window: &mut Window, cx: &mut Context<Self>) {
+        // It only has questions for programs that it does not support well.
+        self.run_script_called("RecoverClassesFromRTTIScript", false, window, cx);
+    }
+
+    /// `may_ask` says whether to let the user answer the questions of a script that has some.
+    fn run_script_called(
+        &mut self,
+        script: &str,
+        may_ask: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let session = self.session.clone();
         let script = session
             .read(cx)
-            .request::<Script>("script.source", json!({ "script": action.0 }));
+            .request::<Script>("script.source", json!({ "script": script }));
         let dock = self.dock.clone();
         let output = self.output.entity_id();
         self.when_known(script, window, cx, move |script, window, cx| {
@@ -546,7 +616,7 @@ impl Workspace {
                 let (script, arguments) = (script.clone(), split_arguments(&arguments));
                 session.update(cx, |s, cx| s.run_script(script, arguments, cx));
             };
-            if !asks {
+            if !(asks && may_ask) {
                 run(String::new(), window, cx);
                 return;
             }
@@ -827,6 +897,11 @@ impl Workspace {
                 }))
                 .child(menu_button("Analysis").dropdown_menu(move |menu, _, _| {
                     menu.menu_with_enable("Analyze…", Box::new(Analyze), idle && has_program)
+                        .menu_with_enable(
+                            "Recover C++ classes",
+                            Box::new(RecoverClasses),
+                            idle && has_program,
+                        )
                         .menu_with_enable("Stop current job", Box::new(CancelJob), !idle)
                 })),
         )
@@ -957,7 +1032,7 @@ fn prompt_for_file(prompt: &'static str, cx: &App) -> ChosenPaths {
 struct Question {
     title: SharedString,
     now: String,
-    hint: Option<&'static str>,
+    hint: Option<SharedString>,
 }
 
 /// Where a dialog is with sending its answer to the engine.
@@ -976,8 +1051,8 @@ impl Question {
         }
     }
 
-    fn hint(mut self, hint: &'static str) -> Self {
-        self.hint = Some(hint);
+    fn hint(mut self, hint: impl Into<SharedString>) -> Self {
+        self.hint = Some(hint.into());
         self
     }
 
@@ -1045,7 +1120,7 @@ impl Question {
                         .v_flex()
                         .gap_2()
                         .child(Input::new(&input))
-                        .children(self.hint.map(|hint| small_print(hint, cx)))
+                        .children(self.hint.clone().map(|hint| small_print(hint, cx)))
                         .children(problem(&sending, cx)),
                 )
                 .on_ok(move |_, window, cx| {
@@ -1058,11 +1133,11 @@ impl Question {
     }
 }
 
-fn small_print(text: &'static str, cx: &App) -> impl IntoElement {
+fn small_print(text: impl Into<SharedString>, cx: &App) -> impl IntoElement {
     div()
         .text_xs()
         .text_color(cx.theme().muted_foreground)
-        .child(text)
+        .child(text.into())
 }
 
 /// Splits at spaces, except inside double quotes.
@@ -1097,6 +1172,7 @@ fn send(
     if sending.read(cx).busy {
         return;
     }
+    let renamed = new_name(&params);
     let answer = session.read(cx).request::<Value>(method, params);
     sending.update(cx, |sending, _| {
         *sending = Sending {
@@ -1112,6 +1188,9 @@ fn send(
             cx.update(|window, cx| {
                 let problem = match answer {
                     Ok(done) => {
+                        if let Some(renamed) = renamed {
+                            session.update(cx, |_, cx| cx.emit(SessionEvent::Renamed(renamed)));
+                        }
                         if let Some(message) = done["message"].as_str() {
                             let message = message.to_string();
                             session.update(cx, |s, cx| s.notice(Level::Info, message, cx));
@@ -1137,6 +1216,17 @@ fn send(
             })
         })
         .detach_and_log_err(cx);
+}
+
+/// The new name that a change gives to something in the decompiled code.
+fn new_name(params: &Value) -> Option<NewName> {
+    let text = |key: &str| Some(params[key].as_str()?.to_string());
+    let (was, what) = match (text("variable"), text("was")) {
+        (Some(was), _) => (was, Renamed::VariableOf(text("function")?)),
+        (None, was) => (was?, Renamed::At(text("address")?)),
+    };
+    let name = text("name").filter(|name| !name.is_empty())?;
+    Some(NewName { was, name, what })
 }
 
 fn problem(sending: &Entity<Sending>, cx: &App) -> Option<impl IntoElement> {
@@ -1364,6 +1454,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::rename))
             .on_action(cx.listener(Self::edit_comment))
             .on_action(cx.listener(Self::set_type))
+            .on_action(cx.listener(Self::split_variable))
             .on_action(cx.listener(Self::new_type))
             .on_action(cx.listener(Self::edit_type))
             .on_action(cx.listener(Self::save_patched_file))
@@ -1371,6 +1462,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::new_script))
             .on_action(cx.listener(Self::edit_script))
             .on_action(cx.listener(Self::run_script))
+            .on_action(cx.listener(Self::recover_classes))
             .on_action(cx.listener(|this, _: &PatchCode, window, cx| this.patch(false, window, cx)))
             .on_action(cx.listener(|this, _: &PatchBytes, window, cx| this.patch(true, window, cx)))
             .on_action(cx.listener(|this, action: &RevertPatch, _, cx| {

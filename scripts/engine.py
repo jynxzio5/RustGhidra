@@ -137,7 +137,8 @@ def java_tool(name: str) -> Path:
 
 def correct_x86(engine: Path) -> None:
     """Changes the description of the x86 instructions and compiles it again."""
-    decompiler.apply_patch("windows-fastfail", engine)
+    for name in ["windows-fastfail", "sse-instructions"]:
+        decompiler.apply_patch(name, engine)
     languages = engine / "Ghidra/Processors/x86/data/languages"
 
     def compile_one(name: str) -> None:

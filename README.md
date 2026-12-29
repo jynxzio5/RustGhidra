@@ -33,10 +33,17 @@ menu. Every push to `main` publishes a new version for Windows and Linux.
 - Imports Windows, Linux, macOS and raw files for dozens of processors, and analyzes them
 - Assembly listing with clickable addresses, and a graph of each function next to it
 - Decompiler with clickable functions and variables, which also finishes very large functions
+- C code also for functions with broken instructions, as in packed programs, for the `switch`es of
+  debug builds, and with SSE instructions that Ghidra gets wrong
 - Structures, enums and other types, edited as C
 - Functions, symbols, strings, references and bytes, all with filters
 - Finds the short strings Ghidra leaves out, such as `"key"` or `"GET"`, and shows them in the C code
-- Rename, retype, comment, undo and redo, saved in a project
+- Rename, retype, comment, undo and redo, saved in a project. Saving keeps what you can undo
+- Give a number in the C code a name, split a variable that is used for several things, and fold
+  blocks you are done with
+- Recover C++ classes, so that virtual calls show the name of the function
+- Shows the `__try` blocks of 64-bit Windows programs, and `strlen`, `memcpy` and `memset` where the
+  compiler has put loops in their place
 - Patch instructions or bytes, and save a changed copy of the program
 - Save the files that are inside a program, such as archives and other programs, to your disk
 - Run the 270 scripts that come with Ghidra, or write your own in Java
@@ -92,7 +99,8 @@ itself. The window does not have to be open.
 | `list_functions`, `decompile`, `disassemble`, `read_memory` | Read code, many functions in one call |
 | `search`, `find_bytes` | Search names, strings, comments, assembly, decompiled C and bytes |
 | `references`, `call_graph` | Follow what uses what |
-| `edit`, `define_types`, `list_types`, `undo` | Rename, retype, comment, add structures and patch code, in batches |
+| `edit`, `define_types`, `list_types`, `undo` | Rename, retype, split variables, name numbers, comment, add structures and patch code, in batches |
+| `recover_classes` | Find the classes of a C++ program and name the functions in virtual calls |
 | `save_patched_file` | Write a copy of the program with the patches in it |
 | `save_bytes` | Write a file that is inside the program, or any other range of bytes, to a file |
 | `run_script`, with `--scripts` | Write and run Ghidra scripts, for what the other tools cannot do |
@@ -115,10 +123,23 @@ script could do that.
 | A | Analyze | ; | Comment |
 | Space | Listing or graph | X | Show references |
 | P | Patch an instruction | Shift+P | Patch bytes |
+| F | Fold a block of C code | Shift+F | Fold all blocks |
+| S | Split a variable | | |
 
 Double-click a function in the decompiler to follow it, or a type in the Types tab to edit it. Shift
 and the wheel scroll sideways. In the graph, drag to move around, and hold Ctrl with the wheel to
 zoom.
+
+## Cleaning up C code
+
+L also works on a number in the C code: call it `MAX_LENGTH`, or write it another way, such as `64`,
+`0x40` or `'@'`. An empty name brings the number back.
+
+Compilers use the same register for things that have nothing to do with each other, and then they can
+end up as one variable. Click it in one place and press S to give it a name of its own there.
+
+For a C++ program that has run-time type information, choose Analysis > Recover C++ classes after
+the analysis. This runs a script of Ghidra that makes a type for each class and its virtual functions.
 
 ## Patching
 
@@ -132,7 +153,9 @@ program. The original file is never changed. A copy no longer has a valid digita
 ## Large programs
 
 You can read and edit a program while a slow function is still being decompiled. After a moment the
-decompiler shows how long it has been working, with a button to stop it.
+decompiler shows how long it has been working, with a button to stop it. After a change, only the
+functions that it matters to are decompiled again, and you can go on reading the old code until the
+new one is there.
 
 To save a file that is inside the program, right-click its data in the listing and choose "Save data
 to a file…".

@@ -32,6 +32,7 @@ PROGRAM = "Ghidra/Features/Decompiler/os/" + (
 # In this order. Together with our own files, they make up the difference to the original.
 PATCHES = [
     "large-functions", "same-result", "vector-lanes", "jump-tables-only", "unused-parameters",
+    "memory-loops", "whole-values", "switch-limits", "broken-code",
 ]  # fmt: skip
 
 ZLIB = ["adler32", "deflate", "inffast", "inflate", "inftrees", "trees", "zutil"]
@@ -215,6 +216,20 @@ def failures(program: Path, engine: Path) -> set[str]:
     return found
 
 
+def own_tests(program: Path, engine: Path) -> bool:
+    """Runs the tests in "decompiler/tests", for what the original does not do."""
+    done = subprocess.run(
+        [program, "-sleighpath", engine, "-path", OURS / "tests", "datatests"],
+        capture_output=True, text=True, errors="replace",
+    )  # fmt: skip
+    total = re.search(r"^Total passing tests = (\d+)", done.stdout, re.M)
+    passed = done.returncode == 0 and total is not None and int(total[1]) > 0
+    print(f"{program.stem}: {total[1] if total else 0} of our own passed", flush=True)
+    if not passed:
+        print(f"{done.stdout[-6000:]}{done.stderr[-2000:]}")
+    return passed
+
+
 def test(engine: Path) -> None:
     """Ghidra's tests need parts that the release does not have, so not all of them can pass. What
     counts is that the same ones do as with the original."""
@@ -251,11 +266,12 @@ def test(engine: Path) -> None:
         programs.append(WORK / "bin" / (f"test-{name}" + (".exe" if WINDOWS else "")))
         compiler.link(files, programs[-1])
     with ThreadPoolExecutor() as pool:
+        own = pool.map(lambda program: own_tests(program, engine), programs[1:])
         original, *others = pool.map(lambda program: failures(program, engine), programs)
     for program, found in zip(programs[1:], others):
         for name in sorted(found ^ original):
             print(f"{program.stem}: {name} {'fails' if name in found else 'passes'}, unlike before")
-    if any(found != original for found in others):
+    if any(found != original for found in others) or not all(list(own)):
         sys.exit(1)
 
 

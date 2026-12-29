@@ -26,12 +26,28 @@ pub enum Level {
     Error,
 }
 
+pub struct NewName {
+    pub was: String,
+    pub name: String,
+    pub what: Renamed,
+}
+
+pub enum Renamed {
+    /// A variable of the function at this address.
+    VariableOf(String),
+    /// What is at this address.
+    At(String),
+}
+
 pub enum SessionEvent {
     ProjectChanged,
     ProgramOpened,
     ProgramClosed,
     /// The program's contents changed; anything on screen may be out of date.
     ProgramChanged,
+    /// Something in decompiled code has a new name, which can be shown before it is decompiled
+    /// again.
+    Renamed(NewName),
     Navigated,
     /// `Session::output` changed.
     ScriptOutput,
@@ -394,7 +410,8 @@ impl Session {
     }
 
     pub fn save(&mut self, cx: &mut Context_) {
-        self.run_job("Saving", "program.save", json!({}), cx, |this, edit, cx| {
+        let params = json!({ "keep_undo": true });
+        self.run_job("Saving", "program.save", params, cx, |this, edit, cx| {
             this.edit = edit;
             this.notice(Level::Info, "Saved", cx);
         });

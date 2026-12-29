@@ -214,6 +214,23 @@ pub struct Variable {
     name: Option<String>,
     /// Its new C type, such as "char *" or a type made with define_types.
     r#type: Option<String>,
+    /// For a variable that is used for several unrelated things: the address of an instruction that
+    /// uses it for one of them. Only that one gets the new name, as a variable of its own.
+    split_at: Option<String>,
+}
+
+#[derive(Deserialize, Serialize, JsonSchema)]
+pub struct Number {
+    /// The function the number is in.
+    function: String,
+    /// The number as it is in the decompiled code, such as 0x40 or -1.
+    value: String,
+    /// What the code should show instead, such as MAX_LENGTH. The same number written in another
+    /// way (64, 0x40, '@') works too. Empty makes it a plain number again.
+    name: String,
+    /// Only the one that the instruction at this address uses. If left out, all in the function
+    /// that have this value.
+    at: Option<String>,
 }
 
 #[derive(Deserialize, Serialize, JsonSchema)]
@@ -274,8 +291,10 @@ pub struct CodePatch {
 pub struct Edit {
     /// Make functions where analysis found none.
     create_functions: Option<Vec<NewFunction>>,
-    /// Rename or retype local variables and parameters.
+    /// Rename, retype or split local variables and parameters.
     variables: Option<Vec<Variable>>,
+    /// Give constants in the decompiled code a name.
+    numbers: Option<Vec<Number>>,
     signatures: Option<Vec<Signature>>,
     /// Give data in memory a type.
     data: Option<Vec<DataType>>,
@@ -320,6 +339,13 @@ pub struct RunScript {
     arguments: Option<Vec<String>>,
     /// Stop it after this many seconds. 40 if left out, because many agents give up on a call
     /// after a minute. At most 3600.
+    seconds: Option<u64>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct RecoverClasses {
+    /// Stop after this many seconds. 40 if left out, because many agents give up on a call after a
+    /// minute. A large program can need several minutes. At most 3600.
     seconds: Option<u64>,
 }
 
@@ -550,7 +576,7 @@ impl Tools {
     }
 
     #[tool(
-        description = "Improve the program: rename, retype, comment, set signatures, create \
+        description = "Improve the program: rename, retype, comment, name constants, set signatures, create \
                        functions, patch code. Give all changes in one call. Every name in the call means what \
                        it meant before the call. Changes are saved, a change that fails does not \
                        stop the others, and undo takes back the whole call. The program file \
@@ -594,6 +620,22 @@ impl Tools {
     }
 
     #[tool(
+        description = "Recover the classes of a C++ program from its run-time type information: \
+                       inheritance, constructors, a type for each class and its virtual functions. \
+                       Decompiled code then names the function in a virtual call. Best right after \
+                       analysis, before other edits. Saved, and one step for undo.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn recover_classes(&self, Parameters(recover): Parameters<RecoverClasses>) -> Outcome {
+        let script = json!({ "script": "RecoverClassesFromRTTIScript" });
+        self.finish_script(script, recover.seconds).await
+    }
+
+    #[tool(
         description = "Run a Ghidra script on the open program, for what the other tools cannot \
                        do. What it changes is saved and is one step for undo. If it fails or runs \
                        out of time, nothing it did to the program is kept. It runs on the user's \
@@ -608,16 +650,8 @@ impl Tools {
         if run.source.is_some() == run.script.is_some() {
             return Err("Give either source or script.".into());
         }
-        let limit = Duration::from_secs(run.seconds.unwrap_or(40).clamp(1, 3600));
-        let result = self
-            .session
-            .lock()
-            .await
-            .run_script(params(run)?, limit)
-            .await?;
-        let failed = result.problem.is_some();
-        let text = text::script(&result, limit);
-        if failed { Err(text) } else { Ok(text) }
+        let seconds = run.seconds;
+        self.finish_script(params(run)?, seconds).await
     }
 
     #[tool(
@@ -730,6 +764,14 @@ impl Tools {
     ) -> Outcome<T> {
         let mut session = self.session.lock().await;
         session.request_when_ready(method, params).await
+    }
+
+    async fn finish_script(&self, script: Value, seconds: Option<u64>) -> Outcome {
+        let limit = Duration::from_secs(seconds.unwrap_or(40).clamp(1, 3600));
+        let result = self.session.lock().await.run_script(script, limit).await?;
+        let failed = result.problem.is_some();
+        let text = text::script(&result, limit);
+        if failed { Err(text) } else { Ok(text) }
     }
 
     /// Warns that an answer given during analysis is only what is known so far.

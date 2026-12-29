@@ -1,0 +1,86 @@
+Show strlen, memcpy and memset where compilers have put loops in their place.
+
+The new steps are in memoryloops.cc. The lengths of these functions are as long as a pointer.
+
+--- a/Ghidra/Features/Decompiler/src/decompile/cpp/userop.hh
++++ b/Ghidra/Features/Decompiler/src/decompile/cpp/userop.hh
+@@ -69,6 +69,10 @@
+   static const uint4 BUILTIN_MEMCPY;		///< Built-in id for memcpy
+   static const uint4 BUILTIN_STRNCPY;		///< Built-in id for strcpy
+   static const uint4 BUILTIN_WCSNCPY;		///< Built-in id for wcsncpy
++  static const uint4 BUILTIN_STRLEN;		///< Built-in id for strlen
++  static const uint4 BUILTIN_WCSLEN;		///< Built-in id for wcslen
++  static const uint4 BUILTIN_COPY;		///< Built-in id for memcpy with a length of any size
++  static const uint4 BUILTIN_MEMSET;		///< Built-in id for memset
+ protected:
+   string name;			///< Low-level name of p-code operator
+   Architecture *glb;		///< Architecture owning the user defined op
+--- a/Ghidra/Features/Decompiler/src/decompile/cpp/userop.cc
++++ b/Ghidra/Features/Decompiler/src/decompile/cpp/userop.cc
+@@ -33,6 +33,10 @@
+ const uint4 UserPcodeOp::BUILTIN_MEMCPY = 0x10000003;
+ const uint4 UserPcodeOp::BUILTIN_STRNCPY = 0x10000004;
+ const uint4 UserPcodeOp::BUILTIN_WCSNCPY = 0x10000005;
++const uint4 UserPcodeOp::BUILTIN_STRLEN = 0x10000006;
++const uint4 UserPcodeOp::BUILTIN_WCSLEN = 0x10000007;
++const uint4 UserPcodeOp::BUILTIN_COPY = 0x10000008;
++const uint4 UserPcodeOp::BUILTIN_MEMSET = 0x10000009;
+ 
+ int4 UserPcodeOp::extractAnnotationSize(const Varnode *vn,const PcodeOp *op)
+ 
+@@ -476,6 +480,29 @@
+       res = new DatatypeUserOp("builtin_wcsncpy",glb,UserPcodeOp::BUILTIN_WCSNCPY,ptrType,ptrType,ptrType,intType);
+       break;
+     }
++    case UserPcodeOp::BUILTIN_STRLEN:
++    case UserPcodeOp::BUILTIN_WCSLEN:
++    case UserPcodeOp::BUILTIN_COPY:
++    case UserPcodeOp::BUILTIN_MEMSET:
++    {
++      TypeFactory *types = glb->types;
++      int4 ptrSize = types->getSizeOfPointer();
++      int4 wordSize = glb->getDefaultDataSpace()->getWordSize();
++      Datatype *voidType = types->getTypeVoid();
++      Datatype *ptrType = types->getTypePointer(ptrSize,voidType,wordSize);
++      Datatype *lengthType = types->getBase(ptrSize,TYPE_UINT);
++      if (i == UserPcodeOp::BUILTIN_COPY)
++	res = new DatatypeUserOp("builtin_memcpy",glb,i,voidType,ptrType,ptrType,lengthType);
++      else if (i == UserPcodeOp::BUILTIN_MEMSET)
++	res = new DatatypeUserOp("builtin_memset",glb,i,voidType,ptrType,types->getBase(1,TYPE_UINT),lengthType);
++      else {
++	bool isWide = (i == UserPcodeOp::BUILTIN_WCSLEN);
++	Datatype *charType = types->getTypeChar(isWide ? types->getSizeOfWChar() : types->getSizeOfChar());
++	ptrType = types->getTypePointer(ptrSize,charType,wordSize);
++	res = new DatatypeUserOp(isWide ? "builtin_wcslen" : "builtin_strlen",glb,i,lengthType,ptrType);
++      }
++      break;
++    }
+     default:
+       throw LowlevelError("Bad built-in userop id");
+   }
+--- a/Ghidra/Features/Decompiler/src/decompile/cpp/coreaction.cc
++++ b/Ghidra/Features/Decompiler/src/decompile/cpp/coreaction.cc
+@@ -18,6 +18,7 @@
+ #include "double.hh"
+ #include "subflow.hh"
+ #include "constseq.hh"
++#include "memoryloops.hh"
+ #include "bitfield.hh"
+ 
+ namespace ghidra {
+@@ -6078,6 +6079,7 @@
+     actfullloop->addAction( new ActionDirectWrite("protorecovery_a", true) );
+     actfullloop->addAction( new ActionDirectWrite("protorecovery_b", false) );
+     actfullloop->addAction( new ActionDeadCode("deadcode") );
++    actfullloop->addAction( new ActionStringLength("constsequence") );
+     actfullloop->addAction( new ActionDoNothing("deadcontrolflow") );
+     actfullloop->addAction( new ActionSwitchNorm("switchnorm") );
+     actfullloop->addAction( new ActionReturnSplit("returnsplit") );
+@@ -6088,6 +6090,7 @@
+   act->addAction( actfullloop );
+   act->addAction( new ActionMappedLocalSync("localrecovery") );
+   act->addAction( new ActionStartCleanUp("cleanup") );
++  act->addAction( new ActionRepeatedStore("constsequence") );
+   {
+     actcleanup = new ActionPool(Action::rule_repeatapply,"cleanup");
+ 

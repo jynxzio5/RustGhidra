@@ -11,11 +11,13 @@ actions!(
         Undo,
         Redo,
         Analyze,
+        RecoverClasses,
         CancelJob,
         GoTo,
         GoBack,
         GoForward,
         Rename,
+        SplitVariable,
         EditComment,
         SetType,
         NewType,
@@ -27,6 +29,9 @@ actions!(
         ShowReferences,
         ToggleGraph,
         CopyAddress,
+        ToggleFold,
+        FoldAll,
+        UnfoldAll,
         CursorUp,
         CursorDown,
         PageUp,
@@ -68,6 +73,7 @@ pub fn bind_keys(cx: &mut App) {
     let code = Some("Listing || Graph || Decompiler");
     let assembly = Some("Listing || Graph");
     let listing = Some("Listing");
+    let decompiler = Some("Decompiler");
     cx.bind_keys([
         KeyBinding::new("ctrl-n", NewProject, anywhere),
         KeyBinding::new("ctrl-o", OpenProject, anywhere),
@@ -88,6 +94,9 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("p", PatchCode, assembly),
         KeyBinding::new("shift-p", PatchBytes, assembly),
         KeyBinding::new("a", Analyze, assembly),
+        KeyBinding::new("s", SplitVariable, decompiler),
+        KeyBinding::new("f", ToggleFold, decompiler),
+        KeyBinding::new("shift-f", FoldAll, decompiler),
         KeyBinding::new("up", CursorUp, listing),
         KeyBinding::new("down", CursorDown, listing),
         KeyBinding::new("pageup", PageUp, listing),

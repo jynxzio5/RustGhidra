@@ -1,0 +1,78 @@
+Find the limit of a switch in code that was compiled without optimization.
+
+There, SUB decides whether a number is too large for the table. The decompiler moved the constants of
+one half of that comparison to the other side, and then did not see that both halves belong together.
+
+--- a/Ghidra/Features/Decompiler/src/decompile/cpp/ruleaction.cc
++++ b/Ghidra/Features/Decompiler/src/decompile/cpp/ruleaction.cc
+@@ -2272,6 +2272,50 @@
+ //   return 1;
+ // }
+ 
++/// \brief Take off the constants that were added to a value before it is compared with another constant
++///
++/// `V + 1 == 7` holds if `V == 6` does. If V is an extension of a smaller value, that is what counts.
++/// \param vn is the value
++/// \param val is the constant, and will hold the new one
++/// \return V
++static Varnode *stripConstants(Varnode *vn,uintb &val)
++
++{
++  while(vn->isWritten()) {
++    PcodeOp *op = vn->getDef();
++    if (op->code() == CPUI_INT_ZEXT) {
++      if (val > calc_mask(op->getIn(0)->getSize())) break;
++    }
++    else {
++      if (op->code() != CPUI_INT_ADD && op->code() != CPUI_INT_SUB) break;
++      if (!op->getIn(1)->isConstant()) break;
++      uintb other = op->getIn(1)->getOffset();
++      val = (op->code() == CPUI_INT_ADD) ? val - other : val + other;
++      val &= calc_mask(vn->getSize());
++    }
++    vn = op->getIn(0);
++  }
++  return vn;
++}
++
++/// \brief Check if a comparison is `V == W` in another form
++///
++/// \param vn1 is V or W, where one of both has to be a constant
++/// \param vn2 is the other one
++/// \param op is the comparison, either INT_EQUAL or INT_NOTEQUAL
++/// \return \b true if it compares the two
++static bool isSameEquality(Varnode *vn1,Varnode *vn2,PcodeOp *op)
++
++{
++  if (vn1->isConstant())
++    std::swap(vn1,vn2);
++  if (!vn2->isConstant() || !op->getIn(1)->isConstant()) return false;
++  uintb val1 = vn2->getOffset();
++  uintb val2 = op->getIn(1)->getOffset();
++  vn1 = stripConstants(vn1,val1);
++  return (vn1 == stripConstants(op->getIn(0),val2) && val1 == val2 && vn1->isHeritageKnown());
++}
++
+ /// \class RuleLessEqual
+ /// \brief Simplify 'less than or equal':  `V < W || V == W  =>  V <= W`
+ ///
+@@ -2315,7 +2359,8 @@
+   if (!compvn1->isHeritageKnown()) return 0;
+   if (!compvn2->isHeritageKnown()) return 0;
+   if (((*compvn1 != *op_equal->getIn(0))||(*compvn2 != *op_equal->getIn(1)))&&
+-      ((*compvn1 != *op_equal->getIn(1))||(*compvn2 != *op_equal->getIn(0))))
++      ((*compvn1 != *op_equal->getIn(1))||(*compvn2 != *op_equal->getIn(0)))&&
++      !isSameEquality(compvn1,compvn2,op_equal))
+     return 0;
+ 
+   if (equalopc == CPUI_INT_NOTEQUAL) { // op_less is redundant
+@@ -2371,7 +2416,8 @@
+   if (!compvn1->isHeritageKnown()) return 0;
+   if (!compvn2->isHeritageKnown()) return 0;
+   if (((*compvn1 != *op_equal->getIn(0))||(*compvn2 != *op_equal->getIn(1)))&&
+-      ((*compvn1 != *op_equal->getIn(1))||(*compvn2 != *op_equal->getIn(0))))
++      ((*compvn1 != *op_equal->getIn(1))||(*compvn2 != *op_equal->getIn(0)))&&
++      !isSameEquality(compvn1,compvn2,op_equal))
+     return 0;
+ 
+   data.opSetInput(op,compvn1,0);

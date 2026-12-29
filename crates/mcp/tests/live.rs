@@ -155,7 +155,7 @@ fn an_agent_can_study_and_improve_a_program() {
 
     let tools = agent.request("tools/list", json!({}));
     let tools = tools["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 18);
+    assert_eq!(tools.len(), 19);
     // Scripts can do anything, so they are only there for those who ask for them.
     assert!(!tools.iter().any(|tool| tool["name"] == "run_script"));
     for tool in tools {
@@ -293,6 +293,32 @@ fn an_agent_can_study_and_improve_a_program() {
         "{shown}"
     );
     assert!(agent.call("edit", json!({})).is_err());
+
+    // Not every number in the code is a constant, so this takes the first that can have a name.
+    let named = all.iter().find_map(|address| {
+        let code = agent.call("decompile", json!({ "functions": [address] }));
+        let code = code.unwrap();
+        let mut words = code.split(|c: char| !c.is_ascii_alphanumeric());
+        let value = words.find(|word| word.starts_with("0x") && word.len() < 7)?;
+        let number = json!({ "function": address, "value": value, "name": "AGENT_LIMIT" });
+        let report = agent.call("edit", json!({ "numbers": [number] })).ok()?;
+        report
+            .starts_with("Applied and saved: 1.")
+            .then(|| address.clone())
+    });
+    let named = json!({ "functions": [named.expect("a number that can have a name")] });
+    let code = agent.call("decompile", named.clone()).unwrap();
+    assert!(code.contains("AGENT_LIMIT"), "{code}");
+    agent.call("undo", json!({})).unwrap();
+    let code = agent.call("decompile", named).unwrap();
+    assert!(!code.contains("AGENT_LIMIT"), "{code}");
+
+    let nowhere = json!({
+        "function": target, "variable": "header", "name": "part", "split_at": "0",
+    });
+    let refused = agent.call("edit", json!({ "variables": [nowhere] }));
+    let refused = refused.unwrap_or_else(|problem| problem);
+    assert!(!refused.contains("Applied and saved: 1"), "{refused}");
 
     let patched = folder.0.join("patched");
     let edit = json!({ "patches": [

@@ -913,7 +913,7 @@ class AgentTools {
 		JsonArray results = new JsonArray();
 		// Every name means what it meant when the request was made, whatever is renamed first.
 		Map<String, Address> places = resolveAll(program, p);
-		Map<Address, HighFunction> decompiled = new HashMap<>();
+		Map<Address, DecompileResults> decompiled = new HashMap<>();
 		Map<HighSymbol, String> renamed = new HashMap<>();
 		DecompInterface decompiler = new DecompInterface();
 		int transaction = program.startTransaction("Agent Edits");
@@ -935,19 +935,41 @@ class AgentTools {
 				if (function == null) {
 					throw new BridgeException("no_function", "There is no function at " + address);
 				}
-				HighFunction high = decompiled.get(function.getEntryPoint());
-				if (high == null) {
-					high = decompile(decompiler, function, monitor);
-					decompiled.put(function.getEntryPoint(), high);
+				DecompileResults code = decompiled.get(function.getEntryPoint());
+				if (code == null) {
+					code = results(decompiler, function, monitor);
+					decompiled.put(function.getEntryPoint(), code);
 				}
 				String name = has(item, "name") ? string(item, "name").trim() : null;
 				DataType type = has(item, "type") ? TypeTools.parse(program, string(item, "type")) : null;
 				String variable = string(item, "variable");
-				String also = updateVariable(variable(high, variable), name, type, renamed);
+				if (has(item, "split_at")) {
+					Address at = resolve(program, string(item, "split_at"));
+					String also = Splitting.split(Splitting.find(code, variable, at),
+						string(item, "name").trim(), type, renamed);
+					return function.getName(true) + ": what " + variable + " is at " + at +
+						" is now " + name + (also == null ? "" : ". " + also);
+				}
+				String also =
+					updateVariable(variable(code.getHighFunction(), variable), name, type, renamed);
 				return function.getName(true) + ": " + variable +
 					(name == null ? "" : " is now " + name) +
 					(type == null ? "" : " with type " + type.getDisplayName()) +
 					(also == null ? "" : ". " + also);
+			});
+			each(p, "numbers", results, item -> {
+				Address address = place(program, places, string(item, "function"));
+				Function function = functionAt(program, address);
+				if (function == null) {
+					throw new BridgeException("no_function", "There is no function at " + address);
+				}
+				Address at = has(item, "at") ? resolve(program, string(item, "at")) : null;
+				String value = string(item, "value").trim();
+				String name = string(item, "name").trim();
+				int count = Numbers.nameAll(results(decompiler, function, monitor), value, at, name);
+				return function.getName(true) + ": " + value +
+					(name.isEmpty() ? " has no name any more" : " is now " + name) + ", in " +
+					count + (count == 1 ? " place" : " places");
 			});
 			each(p, "signatures", results, item -> {
 				Address address = place(program, places, string(item, "function"));
@@ -1047,7 +1069,7 @@ class AgentTools {
 		return address != null ? address : resolve(program, text);
 	}
 
-	private static HighFunction decompile(DecompInterface decompiler, Function function,
+	private static DecompileResults results(DecompInterface decompiler, Function function,
 			TaskMonitor monitor) throws Exception {
 		if (decompiler.getProgram() == null) {
 			decompiler.setOptions(new DecompileOptions());
@@ -1056,14 +1078,13 @@ class AgentTools {
 				throw new BridgeException("decompiler", decompiler.getLastMessage());
 			}
 		}
-		HighFunction high =
-			Decompiling.one(decompiler, function, Decompiling.MOST_SECONDS, monitor)
-					.getHighFunction();
-		if (high == null) {
+		DecompileResults results =
+			Decompiling.one(decompiler, function, Decompiling.MOST_SECONDS, monitor);
+		if (results.getHighFunction() == null || results.getCCodeMarkup() == null) {
 			throw new BridgeException("decompiler",
 				"Could not decompile " + function.getName(true) + " to find its variables");
 		}
-		return high;
+		return results;
 	}
 
 	private static HighSymbol variable(HighFunction high, String name) throws BridgeException {

@@ -24,6 +24,8 @@ import ghidra.util.data.DataTypeParser.AllowedDataTypes;
 
 /** Lists, writes and applies structures, enums and other types. C source is the common language. */
 final class TypeTools {
+	private static final Pattern KEYWORDS =
+		Pattern.compile("\\b(?:struct|union|enum|const|volatile)\\b\\s*");
 	/** Stands for bytes of a structure that nobody has given a meaning yet. */
 	private static final String GAP = "gap_0x";
 	private static final Pattern NAME = Pattern.compile("[A-Za-z_]\\w*");
@@ -63,7 +65,7 @@ final class TypeTools {
 			program.endTransaction(transaction, applied);
 		}
 		session.changed(program);
-		return editState(program);
+		return session.editState(program);
 	}
 
 	//==============================================================================================
@@ -545,11 +547,29 @@ final class TypeTools {
 		});
 	}
 
+	private interface Reader<T> {
+		T read(String text) throws Exception;
+	}
+
+	/** Ghidra knows types only by their names, and does not understand "const struct node *". */
+	private static <T> T readC(String text, Reader<T> reader) throws Exception {
+		String names = KEYWORDS.matcher(text).replaceAll("");
+		try {
+			return reader.read(text);
+		}
+		catch (Exception e) {
+			if (names.equals(text)) {
+				throw e;
+			}
+			return reader.read(names);
+		}
+	}
+
 	static DataType parse(Program program, String text) throws BridgeException {
 		DataTypeManager types = program.getDataTypeManager();
 		try {
-			return new DataTypeParser(types, types, null, AllowedDataTypes.FIXED_LENGTH)
-					.parse(text);
+			return readC(text,
+				c -> new DataTypeParser(types, types, null, AllowedDataTypes.FIXED_LENGTH).parse(c));
 		}
 		catch (Exception e) {
 			throw new BridgeException("rejected", e.getMessage() == null
@@ -559,9 +579,9 @@ final class TypeTools {
 	}
 
 	static void applySignature(Program program, Function function, String text) throws Exception {
-		FunctionDefinitionDataType signature =
-			new FunctionSignatureParser(program.getDataTypeManager(), null)
-					.parse(function.getSignature(), text);
+		FunctionDefinitionDataType signature = readC(text,
+			c -> new FunctionSignatureParser(program.getDataTypeManager(), null)
+					.parse(function.getSignature(), c));
 		var command = new ApplyFunctionSignatureCmd(function.getEntryPoint(), signature,
 			SourceType.USER_DEFINED, true, false, DataTypeConflictHandler.DEFAULT_HANDLER,
 			FunctionRenameOption.RENAME);

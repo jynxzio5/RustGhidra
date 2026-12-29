@@ -1,0 +1,41 @@
+<decompilertest>
+<binaryimage arch="x86:LE:64:default:gcc">
+<bytechunk space="ram" offset="0x100000" readonly="true">
+f20ff007660f7f06c3cccccccccccccc660f383007660f7f06c3cccccccccccc
+f20f70071b660f7f06c3cccccccccccc0f51070f2906c3cccccccccccccccccc
+660f5b07660f7f06c3ccccccccccccccf30f5b07660f7f06c3
+</bytechunk>
+<symbol space="ram" offset="0x100000" name="load_unaligned"/>
+<symbol space="ram" offset="0x100010" name="widen"/>
+<symbol space="ram" offset="0x100020" name="shuffle"/>
+<symbol space="ram" offset="0x100030" name="root"/>
+<symbol space="ram" offset="0x100040" name="round_to_int"/>
+<symbol space="ram" offset="0x100050" name="cut_to_int"/>
+</binaryimage>
+<script>
+  <com>option readonly on</com>
+  <com>lo fu load_unaligned</com>
+  <com>decompile</com>
+  <com>print C</com>
+  <com>lo fu widen</com>
+  <com>decompile</com>
+  <com>print C</com>
+  <com>lo fu shuffle</com>
+  <com>decompile</com>
+  <com>print C</com>
+  <com>lo fu root</com>
+  <com>decompile</com>
+  <com>print C</com>
+  <com>lo fu round_to_int</com>
+  <com>decompile</com>
+  <com>print C</com>
+  <com>lo fu cut_to_int</com>
+  <com>decompile</com>
+  <com>print C</com>
+  <com>quit</com>
+</script>
+<stringmatch name="no register is read before it is set" min="0" max="0">in_XMM</stringmatch>
+<stringmatch name="square root of each part" min="4" max="4">SQRT\(</stringmatch>
+<stringmatch name="rounds each part" min="4" max="4">ROUND\(</stringmatch>
+<stringmatch name="widens" min="1" max="1">pmovzxbw\(\*?\w+\)|pmovzxbw\(\*\([^,]*\)</stringmatch>
+</decompilertest>
