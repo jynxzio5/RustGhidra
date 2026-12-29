@@ -50,6 +50,13 @@ fn every_answer_decodes() {
         assert!(!options.is_empty());
         let result: AnalysisResult = engine.request("analysis.run", json!({})).await.unwrap();
         assert!(!result.cancelled);
+        let mut steps = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if let Event::Progress(progress) = event {
+                steps.extend(progress.message.filter(|_| progress.job == "analysis.run"));
+            }
+        }
+        assert!(!steps.is_empty());
 
         let functions: Rows<Function> = engine.request("functions", json!({})).await.unwrap();
         let _: Rows<Symbol> = engine.request("symbols", json!({})).await.unwrap();
@@ -82,10 +89,57 @@ fn every_answer_decodes() {
             start += page.rows.len();
         }
 
-        let entry: Option<String> = engine.request("function.at", at.clone()).await.unwrap();
-        assert_eq!(entry.as_ref(), Some(&function.address));
+        // A comment adds one row, and only the rows around it are made again.
+        let comment = |text: &str| {
+            let comment = json!({ "address": function.address, "type": "pre", "text": text });
+            engine.request::<EditState>("comment.set", comment)
+        };
+        comment("Read me").await.unwrap();
+        let longer: ListingInfo = engine.request("listing.open", json!({})).await.unwrap();
+        assert_eq!(longer.total, listing.total + 1);
+        let here: ListingPage = engine.request("listing.at", at.clone()).await.unwrap();
+        assert!(here.rows.iter().any(|row| row.kind == RowKind::PreComment));
+        comment("").await.unwrap();
+        let shorter: ListingInfo = engine.request("listing.open", json!({})).await.unwrap();
+        assert_eq!(shorter.total, listing.total);
+
+        let place: Option<FunctionPlace> = engine.request("function.at", at.clone()).await.unwrap();
+        assert!(place.is_some_and(|f| f.address == function.address && f.size > 40));
+
+        // Only the last of several requests counts, and one can be stopped.
+        let other = functions.rows.iter().rfind(|f| !f.thunk).unwrap();
+        let first = engine.request::<Decompiled>("decompile", at.clone());
+        let second = json!({ "address": other.address });
+        let second = engine.request::<Decompiled>("decompile", second);
+        assert_eq!(second.await.unwrap().address, other.address);
+        let given_up = |answer: Result<Decompiled>| {
+            answer.map_or_else(|e| e.kind() == Some("superseded"), |_| true)
+        };
+        assert!(given_up(first.await));
+        let stopped = engine.request::<Decompiled>("decompile", at.clone());
+        let _: bool = engine.request("decompile.cancel", json!({})).await.unwrap();
+        assert!(given_up(stopped.await));
         let code: Decompiled = engine.request("decompile", at.clone()).await.unwrap();
         assert!(code.lines.iter().any(|line| !line.tokens.is_empty()));
+
+        let start = &program.blocks[0].start;
+        let file = folder.0.join("start.bin");
+        let save = json!({ "address": start, "length": 64, "file": file });
+        let saved: SavedBytes = engine.request("bytes.save", save.clone()).await.unwrap();
+        assert_eq!((saved.length, &saved.address), (64, start));
+        let bytes = json!({ "address": start, "length": 64 });
+        let bytes: Bytes = engine.request("bytes", bytes).await.unwrap();
+        let written: String = fs::read(&file)
+            .unwrap()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(bytes.bytes, Some(written));
+        let again = engine.request::<SavedBytes>("bytes.save", save).await;
+        assert_eq!(again.unwrap_err().kind(), Some("exists"));
+        let code = engine.request::<DataItem>("data.at", at.clone()).await;
+        assert_eq!(code.unwrap_err().kind(), Some("no_data"));
+
         let graph: FunctionGraph = engine.request("graph.function", at.clone()).await.unwrap();
         assert_eq!(graph.address, function.address);
         assert_eq!(graph.blocks[0].address, function.address);

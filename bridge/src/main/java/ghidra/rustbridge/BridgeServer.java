@@ -15,7 +15,7 @@ package ghidra.rustbridge;
 
 import java.io.*;
 import java.nio.charset.StandardCharsets;
-import java.util.Map;
+import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -49,6 +49,9 @@ class BridgeServer {
 	record Route(Lane lane, Handler handler) {}
 
 	private static final long PROGRESS_INTERVAL_MS = 100;
+	/** After these, nobody waits for a function of the program that was open. */
+	private static final Set<String> ENDS_DECOMPILING =
+		Set.of("program.open", "program.close", "project.open", "project.create", "project.close");
 
 	private final BufferedReader in;
 	private final PrintStream out;
@@ -61,6 +64,7 @@ class BridgeServer {
 	private final Session session = new Session(this::sendEvent);
 	private final Map<String, Route> routes = session.routes();
 	private volatile JobMonitor currentJob;
+	private volatile TaskMonitor currentDecompile;
 
 	BridgeServer(InputStream in, PrintStream out) {
 		this.in = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8));
@@ -77,6 +81,17 @@ class BridgeServer {
 
 	void run() throws IOException {
 		sendEvent("ready", session.engineInfo());
+		ScheduledExecutorService clock = Executors.newSingleThreadScheduledExecutor(r -> {
+			Thread t = new Thread(r, "Bridge-Progress");
+			t.setDaemon(true);
+			return t;
+		});
+		clock.scheduleWithFixedDelay(() -> {
+			JobMonitor job = currentJob;
+			if (job != null) {
+				job.report();
+			}
+		}, PROGRESS_INTERVAL_MS, PROGRESS_INTERVAL_MS, TimeUnit.MILLISECONDS);
 		String line;
 		while ((line = in.readLine()) != null) {
 			if (!line.isBlank()) {
@@ -114,6 +129,13 @@ class BridgeServer {
 				sendResult(id, new JsonPrimitive(job != null));
 				return;
 			}
+			if (method.equals("decompile.cancel")) {
+				sendResult(id, new JsonPrimitive(replaceDecompile() != null));
+				return;
+			}
+			if (ENDS_DECOMPILING.contains(method)) {
+				replaceDecompile();
+			}
 
 			Route route = routes.get(method);
 			if (route == null) {
@@ -129,27 +151,39 @@ class BridgeServer {
 
 	private void submit(JsonElement id, String method, JsonObject params, Route route) {
 		boolean isDecompile = method.equals("decompile");
-		long ticket = isDecompile ? latestDecompile.incrementAndGet() : 0;
+		if (isDecompile) {
+			replaceDecompile();
+		}
+		long ticket = latestDecompile.get();
 		lanes.get(route.lane()).submit(() -> {
-			// Someone clicking through functions only wants the last one.
-			if (isDecompile && ticket != latestDecompile.get()) {
-				sendError(id, "superseded", "A newer decompile request replaced this one");
-				return;
-			}
 			TaskMonitor monitor = TaskMonitor.DUMMY;
+			JobMonitor job = null;
 			if (route.lane() == Lane.JOB) {
-				JobMonitor job = new JobMonitor(method);
+				job = new JobMonitor(method);
 				currentJob = job;
 				monitor = job;
 			}
+			if (isDecompile) {
+				monitor = new TaskMonitorAdapter(true);
+				currentDecompile = monitor;
+				// Someone clicking through functions only wants the last one.
+				if (ticket != latestDecompile.get()) {
+					sendError(id, "superseded", "A newer decompile request replaced this one");
+					return;
+				}
+			}
 			try {
-				sendResult(id, route.handler().handle(params, monitor));
+				JsonElement result = route.handler().handle(params, monitor);
+				if (job != null) {
+					job.end();
+				}
+				sendResult(id, result);
 			}
 			catch (BridgeException e) {
 				sendError(id, e.getKind(), e.getMessage());
 			}
 			catch (CancelledException e) {
-				sendError(id, "cancelled", "Cancelled");
+				sendError(id, isDecompile ? "superseded" : "cancelled", "Cancelled");
 			}
 			catch (Throwable t) {
 				Msg.error(this, "Request failed: " + method, t);
@@ -157,11 +191,25 @@ class BridgeServer {
 				sendError(id, "failed", message == null ? t.getClass().getSimpleName() : message);
 			}
 			finally {
-				if (route.lane() == Lane.JOB) {
+				if (job != null) {
+					job.end();
 					currentJob = null;
+				}
+				if (isDecompile) {
+					currentDecompile = null;
 				}
 			}
 		});
+	}
+
+	/** Stops the function that is being decompiled, and drops the ones that wait for their turn. */
+	private TaskMonitor replaceDecompile() {
+		latestDecompile.incrementAndGet();
+		TaskMonitor running = currentDecompile;
+		if (running != null) {
+			running.cancel();
+		}
+		return running;
 	}
 
 	private void sendResult(JsonElement id, JsonElement result) {
@@ -197,10 +245,14 @@ class BridgeServer {
 		}
 	}
 
-	/** Forwards task progress as events, at most ten a second. */
+	/** Tells the front end how far a job is. Ghidra's adapter forgets everything it is told. */
 	private class JobMonitor extends TaskMonitorAdapter {
 		private final String method;
-		private long lastSent;
+		private String message;
+		private long progress;
+		private long maximum;
+		private boolean changed;
+		private boolean ended;
 
 		JobMonitor(String method) {
 			super(true);
@@ -208,36 +260,65 @@ class BridgeServer {
 		}
 
 		@Override
-		public void setMessage(String message) {
-			super.setMessage(message);
-			report();
+		public synchronized void setMessage(String text) {
+			changed |= !Objects.equals(message, text);
+			message = text;
 		}
 
 		@Override
-		public void setProgress(long value) {
-			super.setProgress(value);
-			report();
+		public synchronized String getMessage() {
+			return message;
 		}
 
 		@Override
-		public void incrementProgress(long amount) {
-			super.incrementProgress(amount);
-			report();
+		public synchronized void initialize(long max) {
+			maximum = max;
+			progress = 0;
+			changed = true;
 		}
 
-		private void report() {
-			long now = System.currentTimeMillis();
-			synchronized (this) {
-				if (now - lastSent < PROGRESS_INTERVAL_MS) {
-					return;
-				}
-				lastSent = now;
+		@Override
+		public synchronized void setMaximum(long max) {
+			maximum = max;
+			changed = true;
+		}
+
+		@Override
+		public synchronized long getMaximum() {
+			return maximum;
+		}
+
+		@Override
+		public synchronized void setProgress(long value) {
+			progress = value;
+			changed = true;
+		}
+
+		@Override
+		public synchronized void incrementProgress(long amount) {
+			setProgress(progress + amount);
+		}
+
+		@Override
+		public synchronized long getProgress() {
+			return progress;
+		}
+
+		/** Nothing is said about a job after its answer. */
+		synchronized void end() {
+			ended = true;
+		}
+
+		synchronized void report() {
+			if (!changed || ended) {
+				return;
 			}
+			changed = false;
 			JsonObject data = new JsonObject();
 			data.addProperty("job", method);
-			data.addProperty("message", getMessage());
-			data.addProperty("progress", getProgress());
-			data.addProperty("maximum", getMaximum());
+			data.addProperty("message", message);
+			data.addProperty("progress", progress);
+			data.addProperty("maximum", maximum);
 			sendEvent("progress", data);
 		}
 	}

@@ -155,7 +155,7 @@ fn an_agent_can_study_and_improve_a_program() {
 
     let tools = agent.request("tools/list", json!({}));
     let tools = tools["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 17);
+    assert_eq!(tools.len(), 18);
     // Scripts can do anything, so they are only there for those who ask for them.
     assert!(!tools.iter().any(|tool| tool["name"] == "run_script"));
     for tool in tools {
@@ -197,6 +197,10 @@ fn an_agent_can_study_and_improve_a_program() {
         "limit": 3,
     });
     let found = agent.call("search", everywhere).unwrap();
+    assert!(
+        !found.contains("no time") && !found.contains("Not searched"),
+        "{found}"
+    );
     for place in ["names", "strings", "instructions", "code"] {
         assert!(found.contains(&format!("{place}: ")), "{found}");
         assert!(!found.contains(&format!("{place}: nothing")), "{found}");
@@ -214,6 +218,19 @@ fn an_agent_can_study_and_improve_a_program() {
         .unwrap();
     assert!(found.contains(address.as_str()), "{found}");
     assert!(agent.call("find_bytes", json!({ "bytes": "4g" })).is_err());
+    assert!(
+        agent
+            .call("find_bytes", json!({ "bytes": "?? ??" }))
+            .is_err()
+    );
+    let file = folder.0.join("saved.bin");
+    let save = json!({ "at": address, "length": 8, "file": file });
+    let saved = agent.call("save_bytes", save.clone()).unwrap();
+    assert!(saved.contains("Wrote 8 bytes"), "{saved}");
+    let written = fs::read(&file).unwrap();
+    let written: Vec<_> = written.iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(written, bytes);
+    assert!(agent.call("save_bytes", save).is_err());
 
     let around = json!({ "targets": [name, "no_such_name"], "direction": "both" });
     let around = agent.call("references", around).unwrap();
@@ -298,7 +315,7 @@ fn an_agent_can_study_and_improve_a_program() {
     let export = folder.0.join("export");
     let export_to = json!({ "directory": export });
     let exported = agent.call("export_program", export_to.clone()).unwrap();
-    assert!(!exported.contains("could not be"), "{exported}");
+    assert!(!exported.contains("took too long"), "{exported}");
     let index = fs::read_to_string(export.join("functions.tsv")).unwrap();
     let row = index
         .lines()

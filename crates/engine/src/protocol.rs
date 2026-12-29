@@ -386,6 +386,31 @@ pub struct Bytes {
     pub bytes: Option<String>,
 }
 
+/// The function around an address.
+#[derive(Clone, Debug, Deserialize)]
+pub struct FunctionPlace {
+    /// Where the function starts.
+    pub address: String,
+    pub name: String,
+    pub size: u64,
+}
+
+/// A data item, such as a string, a table or a resource.
+#[derive(Clone, Debug, Deserialize)]
+pub struct DataItem {
+    pub address: String,
+    pub name: String,
+    pub length: u64,
+}
+
+/// Memory that was written to a file.
+#[derive(Clone, Debug, Deserialize)]
+pub struct SavedBytes {
+    pub file: String,
+    pub address: String,
+    pub length: u64,
+}
+
 #[derive(Clone, Debug, Deserialize)]
 pub struct Decompiled {
     pub address: String,

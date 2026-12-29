@@ -3,13 +3,16 @@
 use std::{path::PathBuf, rc::Rc};
 
 use engine::{
-    AnalysisResult, EditState, Engine, EngineInfo, Error, Event, Imported, Install, Location,
-    Patched, PatchedFile, ProgramInfo, Progress, ProjectInfo, Script, ScriptResult,
+    AnalysisResult, DataItem, EditState, Engine, EngineInfo, Error, Event, Imported, Install,
+    Location, Patched, PatchedFile, ProgramInfo, Progress, ProjectInfo, SavedBytes, Script,
+    ScriptResult,
 };
 use futures::StreamExt;
 use gpui::{App, AppContext, Context, Entity, EventEmitter, SharedString, TaskExt};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
+
+use crate::panels::thousands;
 
 pub enum Phase {
     Starting,
@@ -424,6 +427,28 @@ impl Session {
     }
 
     /// Writes a copy of the program file with the patches in it.
+    /// Writes one data item, such as a resource, to a file.
+    pub fn save_data(&mut self, data: DataItem, file: PathBuf, cx: &mut Context_) {
+        // The system's own dialog has asked about replacing a file.
+        let params = json!({
+            "address": data.address,
+            "length": data.length,
+            "file": file,
+            "replace": true,
+        });
+        let title = format!("Saving {}", data.name);
+        self.run_job(
+            title,
+            "bytes.save",
+            params,
+            cx,
+            |this, saved: SavedBytes, cx| {
+                let text = format!("Wrote {} bytes to {}", thousands(saved.length), saved.file);
+                this.notice(Level::Info, text, cx);
+            },
+        );
+    }
+
     pub fn save_patched(&mut self, file: PathBuf, cx: &mut Context_) {
         // The system's own dialog has asked about replacing a file.
         let params = json!({ "file": file, "replace": true });

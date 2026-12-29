@@ -6,7 +6,7 @@ mod output;
 mod project;
 mod tables;
 
-pub use decompiler::{DecompilerPanel, Target};
+pub use decompiler::{DecompilerPanel, Target, thousands};
 pub use graph::GraphPanel;
 pub use hex::HexPanel;
 pub use listing::ListingPanel;

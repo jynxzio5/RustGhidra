@@ -13,7 +13,7 @@
  */
 package ghidra.rustbridge;
 
-import java.io.File;
+import java.io.*;
 import java.util.*;
 import java.util.function.BiConsumer;
 
@@ -36,7 +36,7 @@ import ghidra.framework.model.*;
 import ghidra.framework.options.OptionType;
 import ghidra.framework.options.Options;
 import ghidra.framework.project.DefaultProjectManager;
-import ghidra.program.model.address.Address;
+import ghidra.program.model.address.*;
 import ghidra.program.database.ProgramDB;
 import ghidra.program.model.data.DataType;
 import ghidra.program.model.data.StringDataInstance;
@@ -61,6 +61,15 @@ class Session {
 	private static final int DEFAULT_LIMIT = 200_000;
 	private static final int DECOMPILE_TIMEOUT_SECONDS = 60;
 
+	/**
+	 * How long the analysis looks for switches in one function. Ghidra gives it 60 seconds, which
+	 * only functions use up that never finish, while everything else waits for them. The slowest
+	 * switch in a 240 MB program took 4 seconds to find.
+	 */
+	private static final int SWITCH_SECONDS = 12;
+	private static final String SWITCH_SECONDS_OPTION =
+		"Decompiler Switch Analysis.Analysis Decompiler Timeout (sec)";
+
 	/** The stock manager hides its constructor. */
 	private static class BridgeProjectManager extends DefaultProjectManager {
 	}
@@ -76,8 +85,8 @@ class Session {
 	private volatile boolean analyzing;
 
 	// Used only on the query lane.
-	private ListingIndex index;
-	private Program indexProgram;
+	private volatile ListingIndex index;
+	private volatile Program indexProgram;
 	private long generation;
 
 	// Used only on the decompile lane.
@@ -117,7 +126,9 @@ class Session {
 		r.put("strings", query((p, m) -> strings(p)));
 		r.put("xrefs", query((p, m) -> xrefs(p)));
 		r.put("bytes", query((p, m) -> bytes(p)));
-		r.put("decompile", new Route(Lane.DECOMPILE, (p, m) -> decompile(p)));
+		r.put("data.at", query((p, m) -> dataAt(p)));
+		r.put("bytes.save", job(this::saveBytes));
+		r.put("decompile", new Route(Lane.DECOMPILE, this::decompile));
 		r.put("variable.update", new Route(Lane.DECOMPILE, (p, m) -> updateVariable(p)));
 		r.put("rename.symbol", query((p, m) -> renameSymbol(p)));
 		r.put("comment.set", query((p, m) -> setComment(p)));
@@ -274,6 +285,9 @@ class Session {
 		if (has(p, "compiler")) {
 			builder.compiler(string(p, "compiler"));
 		}
+		if (!Libraries.needed(file)) {
+			builder.addLoaderArg(Libraries.LOOKUP, "false");
+		}
 		try (LoadResults<Program> results = builder.load()) {
 			results.save(monitor);
 			JsonObject o = new JsonObject();
@@ -315,6 +329,12 @@ class Session {
 		}
 		program = null;
 		saveOnExit = false;
+		ListingIndex old = index;
+		index = null;
+		indexProgram = null;
+		if (old != null) {
+			old.dispose();
+		}
 		current.release(this);
 		return JsonNull.INSTANCE;
 	}
@@ -484,9 +504,12 @@ class Session {
 		boolean cancelled;
 		int transaction = current.startTransaction("Analysis");
 		try {
+			Options options = current.getOptions(Program.ANALYSIS_PROPERTIES);
+			if (options.isDefaultValue(SWITCH_SECONDS_OPTION)) {
+				options.setInt(SWITCH_SECONDS_OPTION, SWITCH_SECONDS);
+			}
 			manager.initializeOptions();
 			if (has(p, "options")) {
-				Options options = current.getOptions(Program.ANALYSIS_PROPERTIES);
 				for (Map.Entry<String, JsonElement> e : p.getAsJsonObject("options").entrySet()) {
 					options.setBoolean(e.getKey(), e.getValue().getAsBoolean());
 				}
@@ -528,8 +551,14 @@ class Session {
 
 	private JsonElement openListing() throws BridgeException {
 		Program current = requireProgram();
-		index = new ListingIndex(current);
-		indexProgram = current;
+		ListingIndex known = index;
+		if (known != null && indexProgram == current) {
+			known.update();
+		}
+		else {
+			index = new ListingIndex(current);
+			indexProgram = current;
+		}
 		generation++;
 		JsonObject o = new JsonObject();
 		o.addProperty("generation", generation);
@@ -538,10 +567,11 @@ class Session {
 	}
 
 	private ListingIndex requireIndex() throws BridgeException {
-		if (index == null || indexProgram != requireProgram()) {
+		ListingIndex known = index;
+		if (known == null || indexProgram != requireProgram()) {
 			throw new BridgeException("stale", "The listing has to be reopened");
 		}
-		return index;
+		return known;
 	}
 
 	private JsonElement listingRows(JsonObject p) throws BridgeException {
@@ -759,8 +789,14 @@ class Session {
 		Program current = requireProgram();
 		Address address = address(current, string(p, "address"));
 		Function function = current.getFunctionManager().getFunctionContaining(address);
-		return function == null ? JsonNull.INSTANCE
-				: new JsonPrimitive(function.getEntryPoint().toString());
+		if (function == null) {
+			return JsonNull.INSTANCE;
+		}
+		JsonObject o = new JsonObject();
+		o.addProperty("address", function.getEntryPoint().toString());
+		o.addProperty("name", function.getName(true));
+		o.addProperty("size", function.getBody().getNumAddresses());
+		return o;
 	}
 
 	private JsonElement functions(JsonObject p) throws BridgeException {
@@ -858,6 +894,103 @@ class Session {
 		return o;
 	}
 
+	/** The whole data item at an address, such as a resource. */
+	private JsonElement dataAt(JsonObject p) throws BridgeException {
+		Program current = requireProgram();
+		Data data = data(current, address(current, string(p, "address")));
+		Symbol symbol = data.getPrimarySymbol();
+		JsonObject o = new JsonObject();
+		o.addProperty("address", data.getMinAddress().toString());
+		o.addProperty("name", symbol == null ? data.getMinAddress().toString() : symbol.getName());
+		o.addProperty("length", data.getLength());
+		return o;
+	}
+
+	private static Data data(Program program, Address address) throws BridgeException {
+		Data data = program.getListing().getDefinedDataContaining(address);
+		if (data == null) {
+			throw new BridgeException("no_data", "There is no data item at " + address);
+		}
+		return data;
+	}
+
+	private JsonElement saveBytes(JsonObject p, TaskMonitor monitor) throws Exception {
+		return saveBytes(address(requireProgram(), string(p, "address")), p, monitor);
+	}
+
+	/** Writes memory to a file: a number of bytes, or the whole data item if there is no length. */
+	JsonElement saveBytes(Address start, JsonObject p, TaskMonitor monitor) throws Exception {
+		Program current = requireProgram();
+		long length;
+		if (has(p, "length")) {
+			length = p.get("length").getAsLong();
+		}
+		else {
+			Data data = data(current, start);
+			start = data.getMinAddress();
+			length = data.getLength();
+		}
+		Memory memory = current.getMemory();
+		boolean exists = length > 0;
+		try {
+			exists = exists && memory.getAllInitializedAddressSet()
+					.contains(start, start.addNoWrap(length - 1));
+		}
+		catch (AddressOverflowException e) {
+			exists = false;
+		}
+		if (!exists) {
+			throw new BridgeException("rejected",
+				"There are no " + length + " bytes to save at " + start);
+		}
+		File file = newFile(current, p);
+		monitor.initialize(length, "Saving");
+		boolean done = false;
+		try (OutputStream out = new FileOutputStream(file)) {
+			byte[] buffer = new byte[1 << 20];
+			for (long at = 0; at < length; at += buffer.length) {
+				monitor.checkCancelled();
+				int count = (int) Math.min(buffer.length, length - at);
+				memory.getBytes(start.add(at), buffer, 0, count);
+				out.write(buffer, 0, count);
+				monitor.incrementProgress(count);
+			}
+			done = true;
+		}
+		finally {
+			if (!done) {
+				file.delete();
+			}
+		}
+		JsonObject o = new JsonObject();
+		o.addProperty("file", file.toString());
+		o.addProperty("address", start.toString());
+		o.addProperty("length", length);
+		return o;
+	}
+
+	/** {@return the file a request wants written, after checking that nothing gets lost} */
+	static File newFile(Program program, JsonObject p) throws BridgeException, IOException {
+		File file = new File(string(p, "file"));
+		if (file.getCanonicalFile().equals(imported(program).getCanonicalFile())) {
+			throw new BridgeException("rejected",
+				"This is the file the program was imported from. Choose another name");
+		}
+		File folder = file.getAbsoluteFile().getParentFile();
+		if (folder == null || !folder.isDirectory()) {
+			throw new BridgeException("rejected", "There is no folder " + folder);
+		}
+		if (file.exists() && !(has(p, "replace") && p.get("replace").getAsBoolean())) {
+			throw new BridgeException("exists", file + " exists already");
+		}
+		return file;
+	}
+
+	/** {@return where the program was imported from} */
+	static File imported(Program program) {
+		return new File(program.getExecutablePath().replaceFirst("^/(?=[A-Za-z]:)", ""));
+	}
+
 	//==============================================================================================
 	// Decompiler
 	//==============================================================================================
@@ -869,17 +1002,7 @@ class Session {
 			lastResults = null;
 		}
 		if (decompiler == null) {
-			DecompInterface created = new DecompInterface();
-			created.setOptions(new DecompileOptions());
-			created.toggleCCode(true);
-			created.toggleSyntaxTree(true);
-			created.setSimplificationStyle("decompile");
-			if (!created.openProgram(current)) {
-				String message = created.getLastMessage();
-				created.dispose();
-				throw new BridgeException("decompiler", "Decompiler did not start: " + message);
-			}
-			decompiler = created;
+			decompiler = Decompiling.open(current, true);
 			decompilerProgram = current;
 			decompilerModification = current.getModificationNumber();
 		}
@@ -891,19 +1014,23 @@ class Session {
 		return decompiler;
 	}
 
-	private JsonElement decompile(JsonObject p) throws BridgeException {
+	/** {@return how long a request may take, if it says so} */
+	static int seconds(JsonObject p, int otherwise) {
+		return has(p, "seconds") ? Math.clamp(p.get("seconds").getAsLong(), 1, 3600) : otherwise;
+	}
+
+	private JsonElement decompile(JsonObject p, TaskMonitor monitor) throws Exception {
 		Program current = requireProgram();
 		Address address = address(current, string(p, "address"));
 		Function function = current.getFunctionManager().getFunctionContaining(address);
 		if (function == null) {
 			throw new BridgeException("no_function", "No function at " + address);
 		}
-		DecompileResults results = decompilerFor(current).decompileFunction(function,
-			DECOMPILE_TIMEOUT_SECONDS, TaskMonitor.DUMMY);
+		DecompileResults results = Decompiling.one(decompilerFor(current), function,
+			seconds(p, DECOMPILE_TIMEOUT_SECONDS), monitor);
 		ClangTokenGroup markup = results.getCCodeMarkup();
 		if (markup == null) {
-			throw new BridgeException("decompiler",
-				results.isTimedOut() ? "Decompiling timed out" : results.getErrorMessage());
+			throw new BridgeException("decompiler", results.getErrorMessage());
 		}
 		lastResults = results;
 

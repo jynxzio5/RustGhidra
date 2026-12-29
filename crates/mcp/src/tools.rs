@@ -1,8 +1,12 @@
 //! The tools agents see. Descriptions say what an agent cannot guess from the name.
 
-use std::{path::absolute, sync::Arc, time::Duration};
+use std::{
+    path::absolute,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
-use engine::PatchedFile;
+use engine::{PatchedFile, SavedBytes};
 use rmcp::{
     ServerHandler,
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
@@ -80,6 +84,9 @@ pub struct Decompile {
     functions: Vec<String>,
     /// First line to show, to go on reading one very long function.
     from_line: Option<usize>,
+    /// How long one function may take. 40 if left out, because many agents give up on a call after
+    /// a minute. Functions with more than ten thousand instructions can need far more. At most 3600.
+    seconds: Option<u64>,
 }
 
 #[derive(Deserialize, Serialize, JsonSchema)]
@@ -101,7 +108,7 @@ pub enum Place {
     Comments,
     /// Assembly, such as "CPUID" or "XOR .*,0x5a"
     Instructions,
-    /// Decompiled C of every function. Slow the first time on a large program.
+    /// Decompiled C of every function. The first time, a large program can take several calls.
     Code,
 }
 
@@ -284,6 +291,16 @@ pub struct SavePatched {
     file: String,
 }
 
+#[derive(Deserialize, Serialize, JsonSchema)]
+pub struct SaveBytes {
+    /// Name or address.
+    at: String,
+    /// How many bytes to write. If left out, the whole data item at that place, such as a resource.
+    length: Option<u64>,
+    /// Where to write them. There must be no file there yet.
+    file: String,
+}
+
 #[derive(Deserialize, JsonSchema)]
 pub struct Export {
     /// A new or empty folder.
@@ -353,6 +370,7 @@ impl Tools {
         )
     )]
     async fn open_program(&self, Parameters(open): Parameters<Open>) -> Outcome {
+        let start = Instant::now();
         let (file, project) = (open.file.as_deref(), open.project.as_deref());
         let info = self
             .session
@@ -360,7 +378,7 @@ impl Tools {
             .await
             .open(file, project, open.program.as_deref(), open.analyze)
             .await?;
-        let state = match self.wait().await? {
+        let state = match self.wait(start).await? {
             Analysis::Running(progress) => format!(
                 "Analysis is still running ({progress}). Call wait_for_analysis before going on."
             ),
@@ -381,7 +399,7 @@ impl Tools {
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn wait_for_analysis(&self) -> Outcome {
-        Ok(match self.wait().await? {
+        Ok(match self.wait(Instant::now()).await? {
             Analysis::Running(progress) => format!("Still running: {progress}. Call this again."),
             Analysis::Idle => "No analysis is running. The program is ready.".into(),
         })
@@ -411,7 +429,10 @@ impl Tools {
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn decompile(&self, Parameters(ask): Parameters<Decompile>) -> Outcome {
-        let functions = json!({ "functions": ask.functions });
+        let mut functions = json!({ "functions": ask.functions });
+        if let Some(seconds) = ask.seconds {
+            functions["seconds"] = seconds.into();
+        }
         let functions: Vec<text::Code> = self.ask_when_ready("agent.decompile", functions).await?;
         Ok(text::code(&functions, ask.from_line.unwrap_or(1)))
     }
@@ -617,9 +638,30 @@ impl Tools {
     }
 
     #[tool(
+        description = "Write bytes of the program to a new file, such as a program or an archive \
+                       that is stored in its resources. open_program can then open that file.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn save_bytes(&self, Parameters(mut save): Parameters<SaveBytes>) -> Outcome {
+        let file = absolute(&save.file).map_err(|e| e.to_string())?;
+        save.file = file.to_string_lossy().into_owned();
+        let saved: SavedBytes = self
+            .ask_when_ready("agent.save_bytes", params(save)?)
+            .await?;
+        Ok(format!(
+            "Wrote {} bytes from {} to {}.",
+            saved.length, saved.address, saved.file
+        ))
+    }
+
+    #[tool(
         description = "Write the decompiled C of every function to a folder, one file each, with \
                        lists of functions and strings. Good for reading a whole program with \
-                       ordinary file tools.",
+                       ordinary file tools. A large program takes several calls.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -632,12 +674,21 @@ impl Tools {
             directory: String,
             functions: usize,
             written: usize,
-            strings: usize,
+            waiting: usize,
+            strings: Option<usize>,
         }
         let directory = absolute(&export.directory).map_err(|e| e.to_string())?;
         let done: Exported = self
             .ask_when_ready("agent.export", json!({ "directory": directory }))
             .await?;
+        if done.waiting > 0 {
+            return Ok(format!(
+                "Wrote {} of {} functions so far. Call export_program again with the same \
+                 directory to go on.",
+                done.functions - done.waiting,
+                done.functions,
+            ));
+        }
         let missing = done.functions - done.written;
         Ok(format!(
             "Wrote {} functions to {}/functions{}, with functions.tsv ({} rows) and strings.tsv \
@@ -645,22 +696,25 @@ impl Tools {
             done.written,
             done.directory,
             if missing > 0 {
-                format!(" ({missing} could not be decompiled)")
+                format!(
+                    " (not {missing} others: decompiling them took too long or failed, and \
+                     functions.tsv has no file for them)"
+                )
             } else {
                 String::new()
             },
             done.functions,
-            done.strings,
+            done.strings.unwrap_or_default(),
         ))
     }
 }
 
 impl Tools {
     /// Other calls can go on in the meantime.
-    async fn wait(&self) -> Outcome<Analysis> {
+    async fn wait(&self, start: Instant) -> Outcome<Analysis> {
         let outcome = self.session.lock().await.analysis_outcome();
         if let Some(outcome) = outcome {
-            wait(outcome).await?;
+            wait(outcome, start).await?;
         }
         Ok(self.session.lock().await.analysis())
     }

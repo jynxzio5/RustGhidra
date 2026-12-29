@@ -19,6 +19,17 @@ pub struct Overview {
     pub largest: Vec<FunctionRow>,
     pub most_used: Vec<FunctionRow>,
     pub strings: usize,
+    pub large_data: Vec<LargeData>,
+}
+
+/// A resource or another large item in memory.
+#[derive(Deserialize)]
+pub struct LargeData {
+    pub address: String,
+    pub name: Option<String>,
+    pub length: u64,
+    pub start: Option<String>,
+    pub looks_like: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -62,6 +73,9 @@ pub struct Code {
     pub name: Option<String>,
     pub code: Option<String>,
     pub error: Option<String>,
+    /// Whether the decompiler might manage it with more time.
+    #[serde(default)]
+    pub too_large: bool,
     #[serde(default)]
     pub callers: Vec<Place>,
 }
@@ -70,6 +84,12 @@ pub struct Code {
 pub struct Hits {
     pub total: usize,
     pub rows: Vec<Hit>,
+    /// How many functions there was no time for.
+    #[serde(default)]
+    pub waiting: usize,
+    /// Functions that have no code to search.
+    #[serde(default)]
+    pub failed: Vec<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -272,6 +292,22 @@ pub fn overview(o: &Overview) -> String {
             page.line(format!("  and {} more; use search", o.exports.len() - 100));
         }
     }
+    if !o.large_data.is_empty() {
+        page.line("\nLargest data (save_bytes writes one to a file):");
+        for data in &o.large_data {
+            page.line(format!(
+                "  {}  {}  {} bytes  {}",
+                data.address,
+                data.name.as_deref().unwrap_or("(no name)"),
+                data.length,
+                match (&data.looks_like, &data.start) {
+                    (Some(kind), _) => kind.clone(),
+                    (None, Some(start)) => format!("starts with {start}"),
+                    (None, None) => String::new(),
+                },
+            ));
+        }
+    }
     page.line("\nLargest functions:");
     o.largest.iter().for_each(|f| {
         page.line(function_row(f));
@@ -341,6 +377,11 @@ pub fn code(functions: &[Code], from_line: usize) -> String {
         }
         if let Some(error) = &function.error {
             let _ = write!(head, "\n// problem: {}", one_line(error));
+            if function.too_large {
+                head.push_str(
+                    " Read it with disassemble and a count, or ask again with more seconds.",
+                );
+            }
         }
         let body = function.code.as_deref().unwrap_or_default().trim();
         let lines: Vec<&str> = body.lines().skip(from_line.saturating_sub(1)).collect();
@@ -383,6 +424,23 @@ pub fn search(kinds: &[(String, Hits)]) -> String {
         page.line(format!("{kind}: {}", count(hits)));
         for hit in &hits.rows {
             page.line(format!("  {}", hit_row(hit)));
+        }
+        if hits.waiting > 0 {
+            page.line(format!(
+                "  There was no time yet for {} functions. Search again to go on with them.",
+                hits.waiting
+            ));
+        }
+        if !hits.failed.is_empty() {
+            page.line(format!(
+                "  Not searched, because decompiling them took too long or failed: {}{}. Search \
+                 their instructions, or decompile them with more seconds and search again.",
+                hits.failed[..hits.failed.len().min(20)].join(", "),
+                match hits.failed.len() {
+                    0..=20 => String::new(),
+                    all => format!(" and {} more", all - 20),
+                },
+            ));
         }
     }
     page.finish("Use a narrower pattern or a lower limit.")
@@ -668,6 +726,7 @@ mod tests {
             name: Some(name.into()),
             code: Some(code.into()),
             error: None,
+            too_large: false,
             callers: vec![],
         }
     }

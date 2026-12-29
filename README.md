@@ -22,6 +22,7 @@ applications menu. Every push to `main` publishes a new version for Windows and 
 - Functions, symbols, strings, references and bytes, all with filters
 - Rename, retype, comment, undo and redo, saved in a project
 - Patch instructions or bytes, and save a changed copy of the program
+- Save the files that are inside a program, such as archives and other programs, to your disk
 - Run the 270 scripts that come with Ghidra, or write your own in Java
 
 ![The graph of a function](docs/graph.png)
@@ -50,6 +51,7 @@ itself. The window does not have to be open.
 | `references`, `call_graph` | Follow what uses what |
 | `edit`, `define_types`, `list_types`, `undo` | Rename, retype, comment, add structures and patch code, in batches |
 | `save_patched_file` | Write a copy of the program with the patches in it |
+| `save_bytes` | Write a file that is inside the program, or any other range of bytes, to a file |
 | `run_script`, with `--scripts` | Write and run Ghidra scripts, for what the other tools cannot do |
 | `export_program` | Write all decompiled C to a folder, to read with ordinary file tools |
 
@@ -81,6 +83,16 @@ Press P on an instruction and write what should be there instead. Several instru
 with a semicolon between them, and room that is left over is filled with NOPs. Patched bytes are red
 in the listing. The Patches tab lists them, takes single ones back and saves a patched copy of the
 program. The original file is never changed. A copy no longer has a valid digital signature.
+
+## Large programs
+
+You can read and edit a program while a slow function is still being decompiled. After a moment the
+decompiler shows how long it has been working, with a button to stop it. It gives up after a minute
+and says why, and you can let it try for ten minutes instead. A few very large functions, of about
+60 KB and up, are too much for the decompiler whatever the time. Their assembly and graph still work.
+
+To save a file that is inside the program, right-click its data in the listing and choose "Save data
+to a file…".
 
 ## Scripts
 

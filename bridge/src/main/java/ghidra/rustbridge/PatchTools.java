@@ -569,19 +569,7 @@ final class PatchTools {
 	/** Writes the program file as it was imported, with the changed bytes in it. */
 	private JsonElement save(JsonObject p, TaskMonitor monitor) throws Exception {
 		Program program = session.requireProgram();
-		File file = new File(string(p, "file"));
-		File imported = new File(program.getExecutablePath().replaceFirst("^/(?=[A-Za-z]:)", ""));
-		if (file.getCanonicalFile().equals(imported.getCanonicalFile())) {
-			throw new BridgeException("rejected",
-				"This is the file the program was imported from. Choose another name");
-		}
-		File folder = file.getAbsoluteFile().getParentFile();
-		if (folder == null || !folder.isDirectory()) {
-			throw new BridgeException("rejected", "There is no folder " + folder);
-		}
-		if (file.exists() && !(has(p, "replace") && p.get("replace").getAsBoolean())) {
-			throw new BridgeException("exists", file + " exists already");
-		}
+		File file = Session.newFile(program, p);
 		OriginalFileExporter exporter = new OriginalFileExporter();
 		if (!exporter.canExportDomainObject(program)) {
 			throw new BridgeException("rejected",
@@ -590,7 +578,7 @@ final class PatchTools {
 		if (!exporter.export(file, program, null, monitor)) {
 			throw new BridgeException("failed", "Not written: " + exporter.getMessageLog());
 		}
-		if (imported.canExecute()) {
+		if (Session.imported(program).canExecute()) {
 			file.setExecutable(true);
 		}
 		JsonObject o = list(program);

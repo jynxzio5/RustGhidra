@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf, absolute},
     pin::pin,
     sync::{Arc, Mutex, PoisonError},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use engine::{
@@ -40,9 +40,11 @@ pub struct Session {
 
 pub type AnalysisOutcome = watch::Receiver<Option<Outcome<()>>>;
 
-/// Waits for an analysis for as long as an agent is likely to stay on the line.
-pub async fn wait(mut outcome: AnalysisOutcome) -> Outcome<()> {
-    match timeout(PATIENCE, outcome.wait_for(Option::is_some)).await {
+/// Waits for an analysis for as long as an agent is likely to stay on the line, which it has been
+/// since `start`.
+pub async fn wait(mut outcome: AnalysisOutcome, start: Instant) -> Outcome<()> {
+    let left = PATIENCE.saturating_sub(start.elapsed());
+    match timeout(left, outcome.wait_for(Option::is_some)).await {
         Ok(Ok(ended)) => match &*ended {
             Some(Err(error)) => Err(format!("Analysis failed: {error}")),
             _ => Ok(()),

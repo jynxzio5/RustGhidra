@@ -22,6 +22,7 @@ actions!(
         PatchCode,
         PatchBytes,
         SavePatchedFile,
+        SaveData,
         NewScript,
         ShowReferences,
         ToggleGraph,

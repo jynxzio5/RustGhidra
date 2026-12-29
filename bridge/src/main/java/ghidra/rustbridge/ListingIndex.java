@@ -15,14 +15,20 @@ package ghidra.rustbridge;
 
 import java.util.*;
 
+import ghidra.framework.model.*;
 import ghidra.program.model.address.*;
 import ghidra.program.model.listing.*;
 import ghidra.program.model.mem.MemoryBlock;
 import ghidra.program.model.symbol.*;
+import ghidra.program.util.ProgramChangeRecord;
+import ghidra.program.util.ProgramEvent;
 
 /**
  * Maps listing rows to addresses, so a front end can scroll a whole program while asking only for
  * the rows on screen. Runs of undefined bytes share rows instead of taking one row per byte.
+ * <p>
+ * Programs can have millions of rows. They are kept in pieces, and after an edit only the pieces it
+ * touched are made again.
  */
 class ListingIndex {
 
@@ -31,64 +37,85 @@ class ListingIndex {
 	}
 
 	static final int UNDEFINED_BYTES_PER_ROW = 8;
+	private static final int PIECE_BITS = 16;
+	/** With more changes than this, starting over is quicker than looking at each. */
+	private static final int MOST_TOUCHED = 20_000;
 	private static final Kind[] KINDS = Kind.values();
 
-	private final List<Address> addresses = new ArrayList<>();
-	private byte[] kinds = new byte[1024];
-	private long[] lengths = new long[1024];
+	private final Program program;
+	private final Changes changes = new Changes();
+	private final EventQueueID queue;
+	private List<Piece> pieces = List.of();
+	/** The first row of each piece. */
+	private int[] firstRows = {};
+	private int size;
 
 	ListingIndex(Program program) {
-		Listing listing = program.getListing();
-		for (MemoryBlock block : program.getMemory().getBlocks()) {
-			add(block.getStart(), Kind.BLOCK, block.getSize());
-			AddressSet range = new AddressSet(block.getStart(), block.getEnd());
-			NavigableSet<Address> labels = labelAddresses(program, range);
+		this.program = program;
+		queue = program.createPrivateEventQueue(changes, 500);
+		update();
+	}
 
-			InstructionIterator instructions = listing.getInstructions(range, true);
-			DataIterator data = listing.getDefinedData(range, true);
-			CodeUnit nextInstruction = instructions.hasNext() ? instructions.next() : null;
-			CodeUnit nextData = data.hasNext() ? data.next() : null;
-			Address cursor = block.getStart();
+	void dispose() {
+		program.removePrivateEventQueue(queue);
+	}
 
-			while (cursor != null && (nextInstruction != null || nextData != null)) {
-				CodeUnit unit;
-				if (nextData == null || (nextInstruction != null &&
-					nextInstruction.getMinAddress().compareTo(nextData.getMinAddress()) < 0)) {
-					unit = nextInstruction;
-					nextInstruction = instructions.hasNext() ? instructions.next() : null;
-				}
-				else {
-					unit = nextData;
-					nextData = data.hasNext() ? data.next() : null;
-				}
-				Address start = unit.getMinAddress();
-				if (cursor.compareTo(start) < 0) {
-					addUndefined(program, block, cursor, start.previous(), labels);
-				}
-				addHeaders(program, start, labels);
-				add(start, Kind.UNIT, unit.getLength());
-				cursor = nextWithin(block, unit.getMaxAddress());
+	/** Catches up with what has changed in the program since the last time. */
+	void update() {
+		program.flushPrivateEventQueue(queue);
+		Set<Place> touched = changes.take();
+		if (touched == null) {
+			pieces = new ArrayList<>();
+			for (MemoryBlock block : program.getMemory().getBlocks()) {
+				addPieces(block);
 			}
-			if (cursor != null) {
-				addUndefined(program, block, cursor, block.getEnd(), labels);
+			pieces.forEach(this::fill);
+		}
+		else {
+			for (Piece piece : pieces) {
+				if (piece.isIn(touched)) {
+					fill(piece);
+				}
 			}
+		}
+		firstRows = new int[pieces.size()];
+		size = 0;
+		for (int i = 0; i < firstRows.length; i++) {
+			firstRows[i] = size;
+			size += pieces.get(i).rows;
 		}
 	}
 
 	int size() {
-		return addresses.size();
+		return size;
 	}
 
 	Address address(int row) {
-		return addresses.get(row);
+		int at = pieceOf(row);
+		return pieces.get(at).address(row - firstRows[at]);
 	}
 
 	Kind kind(int row) {
-		return KINDS[kinds[row]];
+		int at = pieceOf(row);
+		Piece piece = pieces.get(at);
+		return KINDS[piece.kinds[piece.entryOf(row - firstRows[at])]];
 	}
 
 	long length(int row) {
-		return lengths[row];
+		int at = pieceOf(row);
+		return pieces.get(at).length(row - firstRows[at]);
+	}
+
+	private int pieceOf(int row) {
+		int at = Arrays.binarySearch(firstRows, row);
+		if (at < 0) {
+			return -at - 2;
+		}
+		// Pieces without rows start at the same row as the one after them.
+		while (at + 1 < firstRows.length && firstRows[at + 1] == row) {
+			at++;
+		}
+		return at;
 	}
 
 	/**
@@ -97,91 +124,386 @@ class ListingIndex {
 	 */
 	int locate(Address target) {
 		int low = 0;
-		int high = addresses.size() - 1;
-		int found = -1;
+		int high = pieces.size() - 1;
 		while (low <= high) {
 			int middle = (low + high) >>> 1;
-			if (addresses.get(middle).compareTo(target) <= 0) {
-				found = middle;
+			if (pieces.get(middle).start.compareTo(target) <= 0) {
 				low = middle + 1;
 			}
 			else {
 				high = middle - 1;
 			}
 		}
-		if (found < 0) {
-			return -1;
-		}
-		Address start = addresses.get(found);
-		if (!start.hasSameAddressSpace(target) || target.subtract(start) >= lengths[found]) {
-			return -1;
-		}
-		while (found > 0 && kind(found - 1) != Kind.BLOCK &&
-			addresses.get(found - 1).equals(start)) {
-			found--;
-		}
-		return found;
-	}
-
-	private void add(Address address, Kind kind, long length) {
-		int row = addresses.size();
-		if (row == kinds.length) {
-			kinds = Arrays.copyOf(kinds, row * 2);
-			lengths = Arrays.copyOf(lengths, row * 2);
-		}
-		addresses.add(address);
-		kinds[row] = (byte) kind.ordinal();
-		lengths[row] = length;
-	}
-
-	private void addHeaders(Program program, Address address, NavigableSet<Address> labels) {
-		boolean isFunction = program.getFunctionManager().getFunctionAt(address) != null;
-		if (isFunction) {
-			add(address, Kind.FUNCTION, 1);
-		}
-		if (program.getListing().getComment(CommentType.PRE, address) != null) {
-			add(address, Kind.PRE_COMMENT, 1);
-		}
-		if (!isFunction && labels.contains(address)) {
-			add(address, Kind.LABEL, 1);
-		}
-	}
-
-	private void addUndefined(Program program, MemoryBlock block, Address from, Address to,
-			NavigableSet<Address> labels) {
-		Address cursor = from;
-		while (cursor != null && cursor.compareTo(to) <= 0) {
-			addHeaders(program, cursor, labels);
-			long length = to.subtract(cursor) + 1;
-			Address nextLabel = labels.higher(cursor);
-			if (nextLabel != null && nextLabel.compareTo(to) <= 0) {
-				length = nextLabel.subtract(cursor);
+		// What covers the address may begin some pieces earlier.
+		for (int at = high; at >= 0; at--) {
+			Piece piece = pieces.get(at);
+			if (!piece.start.hasSameAddressSpace(target)) {
+				return -1;
 			}
-			// Uninitialized memory has no bytes to show, so one row covers all of it.
-			if (block.isInitialized()) {
-				length = Math.min(length, UNDEFINED_BYTES_PER_ROW);
+			int row = piece.locate(target.subtract(piece.start));
+			if (row != Piece.NONE_BEFORE) {
+				return row < 0 ? -1 : firstRows[at] + row;
 			}
-			add(cursor, Kind.UNDEFINED, length);
-			cursor = nextWithin(block, cursor.add(length - 1));
+		}
+		return -1;
+	}
+
+	private void addPieces(MemoryBlock block) {
+		Address start = block.getStart();
+		// Uninitialized memory shows as one row however large it is, so it stays in one piece.
+		while (block.isInitialized()) {
+			long left = block.getEnd().subtract(start);
+			long room = (1L << PIECE_BITS) - 1 - (start.getOffset() & ((1L << PIECE_BITS) - 1));
+			if (Long.compareUnsigned(left, room) <= 0) {
+				break;
+			}
+			pieces.add(new Piece(block, start, start.add(room)));
+			start = start.add(room + 1);
+		}
+		pieces.add(new Piece(block, start, block.getEnd()));
+	}
+
+	private void fill(Piece piece) {
+		piece.clear();
+		if (piece.start.equals(piece.block.getStart())) {
+			piece.add(0, Kind.BLOCK, piece.block.getSize());
+		}
+		Listing listing = program.getListing();
+		Address first = piece.start;
+		CodeUnit across = listing.getCodeUnitContaining(first);
+		if (across != null && across.getMinAddress().compareTo(first) < 0) {
+			if (across.getMaxAddress().compareTo(piece.end) >= 0) {
+				return;
+			}
+			first = across.getMaxAddress().next();
+		}
+		AddressSet range = new AddressSet(first, piece.end);
+		Headers headers = new Headers(piece, range);
+		InstructionIterator instructions = listing.getInstructions(range, true);
+		DataIterator data = listing.getDefinedData(range, true);
+		CodeUnit nextInstruction = instructions.hasNext() ? instructions.next() : null;
+		CodeUnit nextData = data.hasNext() ? data.next() : null;
+		long cursor = first.subtract(piece.start);
+		while (nextInstruction != null || nextData != null) {
+			CodeUnit unit;
+			if (nextData == null || (nextInstruction != null &&
+				nextInstruction.getMinAddress().compareTo(nextData.getMinAddress()) < 0)) {
+				unit = nextInstruction;
+				nextInstruction = instructions.hasNext() ? instructions.next() : null;
+			}
+			else {
+				unit = nextData;
+				nextData = data.hasNext() ? data.next() : null;
+			}
+			long start = unit.getMinAddress().subtract(piece.start);
+			addUndefined(piece, headers, cursor, start);
+			headers.addAt(start);
+			piece.add(start, Kind.UNIT, unit.getLength());
+			cursor = start + unit.getLength();
+		}
+		addUndefined(piece, headers, cursor, piece.end.subtract(piece.start) + 1);
+		piece.trim();
+	}
+
+	/** Adds the bytes from one offset up to another, with a new entry wherever something is named. */
+	private static void addUndefined(Piece piece, Headers headers, long from, long to) {
+		long cursor = from;
+		while (cursor < to) {
+			headers.addAt(cursor);
+			long next = Math.min(to, headers.after(cursor));
+			piece.add(cursor, Kind.UNDEFINED, next - cursor);
+			cursor = next;
 		}
 	}
 
-	private static Address nextWithin(MemoryBlock block, Address last) {
-		return last.compareTo(block.getEnd()) >= 0 ? null : last.next();
+	/** The places in a piece that have rows of their own above them. */
+	private class Headers {
+		private final Piece piece;
+		private final NavigableSet<Long> labels = new TreeSet<>();
+		private final NavigableSet<Long> comments = new TreeSet<>();
+
+		Headers(Piece piece, AddressSetView range) {
+			this.piece = piece;
+			SymbolIterator symbols = program.getSymbolTable().getPrimarySymbolIterator(range, true);
+			while (symbols.hasNext()) {
+				labels.add(symbols.next().getAddress().subtract(piece.start));
+			}
+			// Default labels such as LAB_00401000 exist only because something refers to them.
+			AddressIterator targets =
+				program.getReferenceManager().getReferenceDestinationIterator(range, true);
+			while (targets.hasNext()) {
+				labels.add(targets.next().subtract(piece.start));
+			}
+			AddressIterator commented =
+				program.getListing().getCommentAddressIterator(CommentType.PRE, range, true);
+			while (commented.hasNext()) {
+				comments.add(commented.next().subtract(piece.start));
+			}
+		}
+
+		void addAt(long offset) {
+			boolean label = labels.contains(offset);
+			// A function always has a symbol.
+			boolean function = label && program.getFunctionManager()
+					.getFunctionAt(piece.start.add(offset)) != null;
+			if (function) {
+				piece.add(offset, Kind.FUNCTION, 1);
+			}
+			if (comments.contains(offset)) {
+				piece.add(offset, Kind.PRE_COMMENT, 1);
+			}
+			if (label && !function) {
+				piece.add(offset, Kind.LABEL, 1);
+			}
+		}
+
+		long after(long offset) {
+			Long label = labels.higher(offset);
+			Long comment = comments.higher(offset);
+			return Math.min(label == null ? Long.MAX_VALUE : label,
+				comment == null ? Long.MAX_VALUE : comment);
+		}
 	}
 
-	private static NavigableSet<Address> labelAddresses(Program program, AddressSetView range) {
-		NavigableSet<Address> result = new TreeSet<>();
-		SymbolIterator symbols = program.getSymbolTable().getPrimarySymbolIterator(range, true);
-		while (symbols.hasNext()) {
-			result.add(symbols.next().getAddress());
+	/** The rows of up to 64 KB. A run of undefined bytes is one entry, however many rows it has. */
+	private static class Piece {
+		static final int NONE_BEFORE = Integer.MIN_VALUE;
+
+		final MemoryBlock block;
+		final Address start;
+		final Address end;
+		/** Undefined rows end at multiples of eight, wherever the run starts. */
+		private final int shift;
+		private long[] offsets;
+		private long[] lengths;
+		private byte[] kinds;
+		private int[] firstRow;
+		private int entries;
+		private int rows;
+
+		Piece(MemoryBlock block, Address start, Address end) {
+			this.block = block;
+			this.start = start;
+			this.end = end;
+			shift = (int) (start.getOffset() & (UNDEFINED_BYTES_PER_ROW - 1));
+			clear();
 		}
-		// Default labels such as LAB_00401000 exist only because something refers to them.
-		AddressIterator targets =
-			program.getReferenceManager().getReferenceDestinationIterator(range, true);
-		while (targets.hasNext()) {
-			result.add(targets.next());
+
+		void clear() {
+			offsets = new long[16];
+			lengths = new long[16];
+			kinds = new byte[16];
+			firstRow = new int[16];
+			entries = 0;
+			rows = 0;
 		}
-		return result;
+
+		void trim() {
+			resize(entries);
+		}
+
+		private void resize(int length) {
+			offsets = Arrays.copyOf(offsets, length);
+			lengths = Arrays.copyOf(lengths, length);
+			kinds = Arrays.copyOf(kinds, length);
+			firstRow = Arrays.copyOf(firstRow, length);
+		}
+
+		boolean isIn(Set<Place> touched) {
+			long last = end.getOffset() >>> PIECE_BITS;
+			for (long at = start.getOffset() >>> PIECE_BITS; at <= last; at++) {
+				if (touched.contains(new Place(start.getAddressSpace(), at))) {
+					return true;
+				}
+			}
+			return false;
+		}
+
+		void add(long offset, Kind kind, long length) {
+			if (entries == offsets.length) {
+				resize(entries * 2);
+			}
+			offsets[entries] = offset;
+			lengths[entries] = length;
+			kinds[entries] = (byte) kind.ordinal();
+			firstRow[entries] = rows;
+			entries++;
+			rows += isRun(entries - 1) ? rowInRun(offset, offset + length - 1) + 1 : 1;
+		}
+
+		private boolean isRun(int entry) {
+			return kinds[entry] == Kind.UNDEFINED.ordinal() && block.isInitialized();
+		}
+
+		private int rowInRun(long from, long offset) {
+			return (int) ((offset + shift) / UNDEFINED_BYTES_PER_ROW -
+				(from + shift) / UNDEFINED_BYTES_PER_ROW);
+		}
+
+		int entryOf(int row) {
+			int at = Arrays.binarySearch(firstRow, 0, entries, row);
+			return at < 0 ? -at - 2 : at;
+		}
+
+		private long offset(int row, int entry) {
+			int into = row - firstRow[entry];
+			long from = offsets[entry];
+			return into == 0 ? from
+					: ((from + shift) / UNDEFINED_BYTES_PER_ROW + into) * UNDEFINED_BYTES_PER_ROW -
+						shift;
+		}
+
+		Address address(int row) {
+			return start.add(offset(row, entryOf(row)));
+		}
+
+		long length(int row) {
+			int entry = entryOf(row);
+			if (!isRun(entry)) {
+				return lengths[entry];
+			}
+			long from = offset(row, entry);
+			long rowEnd = ((from + shift) / UNDEFINED_BYTES_PER_ROW + 1) * UNDEFINED_BYTES_PER_ROW -
+				shift;
+			return Math.min(rowEnd, offsets[entry] + lengths[entry]) - from;
+		}
+
+		/** Finds the first row about an offset: -1 if nothing covers it, or NONE_BEFORE. */
+		int locate(long target) {
+			int low = 0;
+			int high = entries - 1;
+			while (low <= high) {
+				int middle = (low + high) >>> 1;
+				if (offsets[middle] <= target) {
+					low = middle + 1;
+				}
+				else {
+					high = middle - 1;
+				}
+			}
+			// The heading of the block covers everything, and something before it may as well.
+			if (high < 0) {
+				return NONE_BEFORE;
+			}
+			if (target - offsets[high] >= lengths[high]) {
+				return -1;
+			}
+			if (isRun(high)) {
+				int into = rowInRun(offsets[high], target);
+				if (into > 0) {
+					return firstRow[high] + into;
+				}
+			}
+			while (high > 0 && offsets[high - 1] == offsets[high] &&
+				kinds[high - 1] != Kind.BLOCK.ordinal()) {
+				high--;
+			}
+			return firstRow[high];
+		}
+	}
+
+	private record Place(AddressSpace space, long number) {}
+
+	/** Collects which pieces are out of date. */
+	private static class Changes implements DomainObjectListener {
+		/** Null when everything is. */
+		private Set<Place> touched;
+
+		synchronized Set<Place> take() {
+			Set<Place> taken = touched;
+			touched = new HashSet<>();
+			return taken;
+		}
+
+		@Override
+		public synchronized void domainObjectChanged(DomainObjectChangedEvent event) {
+			for (DomainObjectChangeRecord change : event) {
+				if (touched == null) {
+					return;
+				}
+				note(change);
+				if (touched != null && touched.size() > MOST_TOUCHED) {
+					touched = null;
+				}
+			}
+		}
+
+		private void note(DomainObjectChangeRecord change) {
+			if (change.getEventType() instanceof DomainObjectEvent event) {
+				if (event == DomainObjectEvent.RESTORED) {
+					touched = null;
+				}
+				return;
+			}
+			if (!(change.getEventType() instanceof ProgramEvent event)) {
+				touched = null;
+				return;
+			}
+			switch (event) {
+				case CODE_ADDED, CODE_REMOVED, CODE_REPLACED, COMMENT_CHANGED, FUNCTION_ADDED,
+						FUNCTION_REMOVED, SYMBOL_ADDED, SYMBOL_REMOVED, SYMBOL_RENAMED,
+						SYMBOL_PRIMARY_STATE_CHANGED, SYMBOL_ADDRESS_CHANGED, REFERENCE_ADDED,
+						REFERENCE_REMOVED -> {
+					touch(change);
+				}
+				case MEMORY_BYTES_CHANGED, SYMBOL_SOURCE_CHANGED, SYMBOL_ANCHOR_FLAG_CHANGED,
+						SYMBOL_SCOPE_CHANGED, SYMBOL_ASSOCIATION_ADDED, SYMBOL_ASSOCIATION_REMOVED,
+						SYMBOL_DATA_CHANGED, EXTERNAL_ENTRY_ADDED, EXTERNAL_ENTRY_REMOVED,
+						EXTERNAL_NAME_ADDED, EXTERNAL_NAME_REMOVED, EXTERNAL_NAME_CHANGED,
+						EXTERNAL_REFERENCE_ADDED, EXTERNAL_REFERENCE_REMOVED,
+						REFERENCE_TYPE_CHANGED, REFERNCE_PRIMARY_SET, REFERENCE_PRIMARY_REMOVED,
+						EQUATE_ADDED, EQUATE_REMOVED, EQUATE_REFERENCE_ADDED,
+						EQUATE_REFERENCE_REMOVED, EQUATE_RENAMED, PROGRAM_TREE_CREATED,
+						PROGRAM_TREE_REMOVED, PROGRAM_TREE_RENAMED, GROUP_ADDED, GROUP_REMOVED,
+						GROUP_RENAMED, GROUP_COMMENT_CHANGED, GROUP_ALIAS_CHANGED, GROUP_REPARENTED,
+						MODULE_REORDERED, FRAGMENT_MOVED, FRAGMENT_CHANGED, DATA_TYPE_CATEGORY_ADDED,
+						DATA_TYPE_CATEGORY_REMOVED, DATA_TYPE_CATEGORY_RENAMED,
+						DATA_TYPE_CATEGORY_MOVED, DATA_TYPE_ADDED, DATA_TYPE_RENAMED,
+						DATA_TYPE_MOVED, SOURCE_ARCHIVE_ADDED, SOURCE_ARCHIVE_CHANGED,
+						BOOKMARK_TYPE_ADDED, BOOKMARK_TYPE_REMOVED, BOOKMARK_ADDED, BOOKMARK_REMOVED,
+						BOOKMARK_CHANGED, FUNCTION_TAG_CREATED, FUNCTION_TAG_CHANGED,
+						FUNCTION_TAG_DELETED, FUNCTION_TAG_APPLIED, FUNCTION_TAG_UNAPPLIED,
+						FUNCTION_BODY_CHANGED, FUNCTION_CHANGED, VARIABLE_REFERENCE_ADDED,
+						VARIABLE_REFERENCE_REMOVED, FALLTHROUGH_CHANGED, FLOW_OVERRIDE_CHANGED,
+						CODE_UNIT_PROPERTY_CHANGED, CODE_UNIT_PROPERTY_ALL_REMOVED,
+						CODE_UNIT_PROPERTY_RANGE_REMOVED, ADDRESS_PROPERTY_MAP_ADDED,
+						ADDRESS_PROPERTY_MAP_REMOVED, ADDRESS_PROPERTY_MAP_CHANGED,
+						INT_PROPERTY_MAP_ADDED, INT_PROPERTY_MAP_REMOVED, INT_PROPERTY_MAP_CHANGED -> {
+					// These change what is in a row at most, not which rows there are.
+				}
+				default -> touched = null;
+			}
+		}
+
+		private void touch(DomainObjectChangeRecord change) {
+			if (change instanceof ProgramChangeRecord record && record.getStart() != null) {
+				touch(record.getStart(), record.getEnd());
+				// The label is where a reference leads.
+				for (Object about : Arrays.asList(record.getObject(), record.getOldValue(),
+					record.getNewValue())) {
+					if (about instanceof Reference reference) {
+						touch(reference.getToAddress(), reference.getToAddress());
+					}
+				}
+			}
+			else {
+				touched = null;
+			}
+		}
+
+		private void touch(Address from, Address to) {
+			if (touched == null || !from.isMemoryAddress()) {
+				return;
+			}
+			long first = from.getOffset() >>> PIECE_BITS;
+			long last = to == null ? first : to.getOffset() >>> PIECE_BITS;
+			if (last - first > MOST_TOUCHED) {
+				touched = null;
+				return;
+			}
+			for (long at = first; at <= last; at++) {
+				touched.add(new Place(from.getAddressSpace(), at));
+			}
+		}
 	}
 }

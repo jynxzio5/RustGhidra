@@ -28,8 +28,6 @@ import ghidra.app.cmd.comments.SetCommentCmd;
 import ghidra.app.cmd.disassemble.DisassembleCommand;
 import ghidra.app.cmd.function.*;
 import ghidra.app.decompiler.*;
-import ghidra.app.decompiler.parallel.DecompilerCallback;
-import ghidra.app.decompiler.parallel.ParallelDecompiler;
 import ghidra.app.util.NamespaceUtils;
 import ghidra.framework.cmd.Command;
 import ghidra.program.model.address.*;
@@ -49,13 +47,8 @@ import ghidra.util.task.TaskMonitor;
  */
 class AgentTools {
 
-	private static final int DECOMPILE_TIMEOUT_SECONDS = 60;
 	private static final int MAX_INSTRUCTIONS = 3000;
 	private static final int MAX_CALL_DEPTH = 6;
-	private static final long MAX_CACHED_CHARACTERS = 128_000_000;
-
-	private record Decompiled(Function function, String code, String error) {
-	}
 
 	private record SizedFunction(Function function, long size, int references) {
 	}
@@ -70,10 +63,27 @@ class AgentTools {
 	private final ScriptTools scripts;
 
 	// Used only on the job lane.
-	private final Map<Address, Decompiled> cache = new HashMap<>();
-	private Program cacheProgram;
-	private long cacheModification;
-	private long cachedCharacters;
+	/** Many agents give up on a call after a minute, so none of these comes close to one. */
+	private static final int ONE_FUNCTION_SECONDS = 40;
+	private static final int EACH_OF_ALL_SECONDS = 20;
+	private static final int ALL_FUNCTIONS_SECONDS = 40;
+
+	private static final int LARGE_DATA = 4096;
+	private static final Map<String, String> FILE_STARTS = Map.ofEntries(
+		Map.entry("MZ", "Windows program"), Map.entry("\u007fELF", "ELF program"),
+		Map.entry("PK\u0003\u0004", "ZIP archive"), Map.entry("7z\u00bc\u00af", "7z archive"),
+		Map.entry("Rar!", "RAR archive"), Map.entry("MSCF", "cabinet archive"),
+		Map.entry("\u001f\u008b", "gzip data"), Map.entry("(\u00b5/\u00fd", "zstd data"),
+		Map.entry("\u00fd7zXZ", "xz data"), Map.entry("\u0089PNG", "PNG picture"),
+		Map.entry("\u00ff\u00d8\u00ff", "JPEG picture"), Map.entry("GIF8", "GIF picture"),
+		Map.entry("DDS ", "DDS texture"), Map.entry("OggS", "Ogg sound"),
+		Map.entry("RIFF", "RIFF sound or video"), Map.entry("%PDF", "PDF document"),
+		Map.entry("SQLite format", "SQLite database"), Map.entry("<?xml", "XML"),
+		Map.entry("\u0000\u0001\u0000\u0000", "TrueType font"), Map.entry("OTTO", "OpenType font"),
+		Map.entry("DXBC", "compiled shader"));
+
+	private final Decompiling decompiling = new Decompiling();
+	private Export export;
 
 	AgentTools(Session session, PatchTools patches, ScriptTools scripts) {
 		this.session = session;
@@ -103,6 +113,8 @@ class AgentTools {
 			return result;
 		}));
 		r.put("agent.export", new Route(Lane.JOB, this::export));
+		r.put("agent.save_bytes", new Route(Lane.JOB, (p, m) -> session.saveBytes(
+			resolve(session.requireProgram(), string(p, "at")), p, m)));
 		return r;
 	}
 
@@ -262,7 +274,43 @@ class AgentTools {
 			strings++;
 		}
 		o.addProperty("strings", strings);
+		o.add("large_data", largeData(program));
 		return o;
+	}
+
+	/** Resources and other large items, which are often files of their own. */
+	private static JsonArray largeData(Program program) throws Exception {
+		List<Data> large = new ArrayList<>();
+		for (Data data : program.getListing().getDefinedData(true)) {
+			if (data.getLength() >= LARGE_DATA) {
+				large.add(data);
+			}
+		}
+		large.sort(Comparator.comparingInt(Data::getLength).reversed());
+		JsonArray rows = new JsonArray();
+		for (Data data : large.subList(0, Math.min(10, large.size()))) {
+			Symbol symbol = data.getPrimarySymbol();
+			byte[] start = new byte[16];
+			boolean readable = data.getBytes(start, 0) == start.length;
+			JsonObject o = new JsonObject();
+			o.addProperty("address", data.getMinAddress().toString());
+			o.addProperty("name", symbol == null ? null : symbol.getName(true));
+			o.addProperty("length", data.getLength());
+			o.addProperty("start", readable ? HexFormat.ofDelimiter(" ").formatHex(start) : null);
+			o.addProperty("looks_like", readable ? looksLike(start) : null);
+			rows.add(o);
+		}
+		return rows;
+	}
+
+	private static String looksLike(byte[] start) {
+		String text = new String(start, StandardCharsets.ISO_8859_1);
+		for (Map.Entry<String, String> known : FILE_STARTS.entrySet()) {
+			if (text.startsWith(known.getKey())) {
+				return known.getValue();
+			}
+		}
+		return null;
 	}
 
 	private static SizedFunction sized(Program program, Function function) {
@@ -320,63 +368,6 @@ class AgentTools {
 	// Decompiled code
 	//==============================================================================================
 
-	/** Decompiles on every core. Results stay cached until the program changes. */
-	private Map<Address, Decompiled> decompileAll(Program program, Collection<Function> functions,
-			TaskMonitor monitor) throws Exception {
-		if (cacheProgram != program || cacheModification != program.getModificationNumber() ||
-			cachedCharacters > MAX_CACHED_CHARACTERS) {
-			cache.clear();
-			cachedCharacters = 0;
-			cacheProgram = program;
-			cacheModification = program.getModificationNumber();
-		}
-		Map<Address, Decompiled> found = new HashMap<>();
-		List<Function> missing = new ArrayList<>();
-		for (Function function : functions) {
-			Decompiled known = cache.get(function.getEntryPoint());
-			if (known != null) {
-				found.put(function.getEntryPoint(), known);
-			}
-			else {
-				missing.add(function);
-			}
-		}
-		if (missing.isEmpty()) {
-			return found;
-		}
-		DecompilerCallback<Decompiled> callback = new DecompilerCallback<>(program, decompiler -> {
-			decompiler.setOptions(new DecompileOptions());
-			decompiler.toggleCCode(true);
-			decompiler.toggleSyntaxTree(false);
-		}) {
-			@Override
-			public Decompiled process(DecompileResults results, TaskMonitor m) {
-				DecompiledFunction code = results.getDecompiledFunction();
-				String error = results.getErrorMessage();
-				return new Decompiled(results.getFunction(), code == null ? null : code.getC(),
-					results.isTimedOut() ? "Decompiling timed out"
-							: error == null || error.isBlank() ? null : error.strip());
-			}
-		};
-		callback.setTimeout(DECOMPILE_TIMEOUT_SECONDS);
-		try {
-			for (Decompiled result : ParallelDecompiler.decompileFunctions(callback, missing,
-				monitor)) {
-				if (result != null) {
-					Address entry = result.function().getEntryPoint();
-					found.put(entry, result);
-					cache.put(entry, result);
-					cachedCharacters += result.code() == null ? 0 : result.code().length();
-				}
-			}
-		}
-		finally {
-			callback.dispose();
-		}
-		monitor.checkCancelled();
-		return found;
-	}
-
 	private JsonElement decompile(JsonObject p, TaskMonitor monitor) throws Exception {
 		Program program = session.requireProgram();
 		JsonArray rows = new JsonArray();
@@ -398,16 +389,19 @@ class AgentTools {
 				row.addProperty("error", e.getMessage());
 			}
 		}
-		Map<Address, Decompiled> results =
-			decompileAll(program, new LinkedHashSet<>(wanted.values()), monitor);
+		int seconds = seconds(p, ONE_FUNCTION_SECONDS);
+		Map<Address, Decompiling.Result> results = decompiling.all(program,
+			new LinkedHashSet<>(wanted.values()), seconds, seconds + 5, monitor);
 		for (JsonObject row : order) {
 			Function function = wanted.get(row);
 			if (function != null) {
-				Decompiled result = results.get(function.getEntryPoint());
+				Decompiling.Result result = results.get(function.getEntryPoint());
 				row.addProperty("address", function.getEntryPoint().toString());
 				row.addProperty("name", function.getName(true));
 				row.addProperty("code", result == null ? null : result.code());
-				row.addProperty("error", result == null ? "Not decompiled" : result.error());
+				row.addProperty("error", result == null
+						? "There was no time left for this one. Ask for it again." : result.error());
+				row.addProperty("too_large", result != null && result.tooLarge());
 				JsonArray callers = new JsonArray();
 				function.getCallingFunctions(monitor)
 						.stream()
@@ -459,7 +453,10 @@ class AgentTools {
 				case "strings" -> searchStrings(program, pattern, hits, monitor);
 				case "comments" -> searchComments(program, pattern, hits, monitor);
 				case "instructions" -> searchInstructions(program, pattern, hits, monitor);
-				case "code" -> searchCode(program, pattern, hits, monitor);
+				case "code" -> {
+					result.add("code", searchCode(program, pattern, hits, monitor));
+					continue;
+				}
 				default -> throw new BridgeException("bad_request",
 					"Cannot search in \"" + kind.getAsString() + "\"");
 			}
@@ -559,13 +556,21 @@ class AgentTools {
 		return functions;
 	}
 
-	private void searchCode(Program program, Pattern pattern, Hits hits, TaskMonitor monitor)
-			throws Exception {
+	private JsonObject searchCode(Program program, Pattern pattern, Hits hits,
+			TaskMonitor monitor) throws Exception {
 		List<Function> functions = functionsWithCode(program);
-		Map<Address, Decompiled> results = decompileAll(program, functions, monitor);
+		Map<Address, Decompiling.Result> results = decompiling.all(program, functions,
+			EACH_OF_ALL_SECONDS, ALL_FUNCTIONS_SECONDS, monitor);
+		int waiting = 0;
+		JsonArray failed = new JsonArray();
 		for (Function function : functions) {
-			Decompiled result = results.get(function.getEntryPoint());
-			if (result == null || result.code() == null) {
+			Decompiling.Result result = results.get(function.getEntryPoint());
+			if (result == null) {
+				waiting++;
+				continue;
+			}
+			if (result.code() == null) {
+				failed.add(function.getName(true));
 				continue;
 			}
 			int number = 0;
@@ -578,6 +583,19 @@ class AgentTools {
 				}
 			}
 		}
+		JsonObject o = hits.toJson();
+		o.addProperty("waiting", waiting);
+		o.add("failed", failed);
+		return o;
+	}
+
+	private static boolean matches(byte[] buffer, int at, byte[] bytes, byte[] mask) {
+		for (int i = 0; i < bytes.length; i++) {
+			if ((buffer[at + i] & mask[i]) != bytes[i]) {
+				return false;
+			}
+		}
+		return true;
 	}
 
 	private JsonElement findBytes(JsonObject p, TaskMonitor monitor) throws Exception {
@@ -599,23 +617,32 @@ class AgentTools {
 			bytes[i] = (byte) Integer.parseInt(parts[i], 16);
 			mask[i] = (byte) 0xff;
 		}
+		int first = 0;
+		while (first < mask.length && mask[first] == 0) {
+			first++;
+		}
+		if (first == mask.length) {
+			throw new BridgeException("bad_request", "Give at least one byte that is not ??.");
+		}
 		Hits hits = new Hits(number(p, "limit", 50));
+		// Memory.findBytes reads one byte at a time, which takes long in a large program.
+		int step = 1 << 20;
+		byte[] buffer = new byte[step + bytes.length - 1];
 		for (MemoryBlock block : program.getMemory().getBlocks()) {
 			if (!block.isInitialized()) {
 				continue;
 			}
-			Address from = block.getStart();
-			while (from != null) {
+			for (long from = 0; from < block.getSize(); from += step) {
 				monitor.checkCancelled();
-				Address found = program.getMemory()
-						.findBytes(from, block.getEnd(), bytes, mask, true, monitor);
-				if (found == null) {
-					break;
+				int count = block.getBytes(block.getStart().add(from), buffer, 0,
+					(int) Math.min(buffer.length, block.getSize() - from));
+				for (int at = 0; at < step && at + bytes.length <= count; at++) {
+					if (buffer[at + first] == bytes[first] && matches(buffer, at, bytes, mask) &&
+						hits.wantsMore()) {
+						Address found = block.getStart().add(from + at);
+						hits.rows.add(hit(program, found, hex(program, found, bytes.length)));
+					}
 				}
-				if (hits.wantsMore()) {
-					hits.rows.add(hit(program, found, hex(program, found, bytes.length)));
-				}
-				from = found.equals(block.getEnd()) ? null : found.next();
 			}
 		}
 		return hits.toJson();
@@ -1020,18 +1047,16 @@ class AgentTools {
 	}
 
 	private static HighFunction decompile(DecompInterface decompiler, Function function,
-			TaskMonitor monitor) throws BridgeException {
-		Program program = function.getProgram();
+			TaskMonitor monitor) throws Exception {
 		if (decompiler.getProgram() == null) {
 			decompiler.setOptions(new DecompileOptions());
 			decompiler.toggleSyntaxTree(true);
-			if (!decompiler.openProgram(program)) {
+			if (!decompiler.openProgram(function.getProgram())) {
 				throw new BridgeException("decompiler", decompiler.getLastMessage());
 			}
 		}
-		HighFunction high =
-			decompiler.decompileFunction(function, DECOMPILE_TIMEOUT_SECONDS, monitor)
-					.getHighFunction();
+		HighFunction high = Decompiling.one(decompiler, function, ONE_FUNCTION_SECONDS, monitor)
+				.getHighFunction();
 		if (high == null) {
 			throw new BridgeException("decompiler",
 				"Could not decompile " + function.getName(true) + " to find its variables");
@@ -1057,39 +1082,69 @@ class AgentTools {
 	// Export
 	//==============================================================================================
 
+	/** An export that takes more than one request. */
+	private record Export(Path folder, Program program, long modification,
+			Map<Address, String> files) {}
+
 	/** Writes the whole program as text files, for tools that work on files. */
 	private JsonElement export(JsonObject p, TaskMonitor monitor) throws Exception {
 		Program program = session.requireProgram();
 		Path folder = Path.of(string(p, "directory"));
-		if (Files.exists(folder)) {
-			try (var entries = Files.newDirectoryStream(folder)) {
-				if (entries.iterator().hasNext()) {
-					throw new BridgeException("exists", folder + " is not empty");
+		boolean goesOn = export != null && export.folder().equals(folder) &&
+			export.program() == program;
+		if (goesOn && export.modification() != program.getModificationNumber()) {
+			export = null;
+			throw new BridgeException("changed",
+				"The program has changed since this export began. Start again in a new folder.");
+		}
+		if (!goesOn) {
+			if (Files.exists(folder)) {
+				try (var entries = Files.newDirectoryStream(folder)) {
+					if (entries.iterator().hasNext()) {
+						throw new BridgeException("exists", folder + " is not empty");
+					}
 				}
 			}
+			export = new Export(folder, program, program.getModificationNumber(), new HashMap<>());
 		}
+		Map<Address, String> files = export.files();
 		Path code = Files.createDirectories(folder.resolve("functions"));
 		List<Function> functions = functionsWithCode(program);
-		Map<Address, Decompiled> results = decompileAll(program, functions, monitor);
-		int written = 0;
+		List<Function> missing = new ArrayList<>(functions);
+		missing.removeIf(function -> files.containsKey(function.getEntryPoint()));
+		Map<Address, Decompiling.Result> results = decompiling.all(program, missing,
+			EACH_OF_ALL_SECONDS, ALL_FUNCTIONS_SECONDS, monitor);
+		for (Function function : missing) {
+			Decompiling.Result result = results.get(function.getEntryPoint());
+			if (result == null) {
+				continue;
+			}
+			String file = "";
+			if (result.code() != null) {
+				// Names come from the program being studied, so only plain characters are kept.
+				String name = function.getName().replaceAll("[^A-Za-z0-9_]", "_");
+				file = function.getEntryPoint().toString().replaceAll("[^A-Za-z0-9_]", "_") + "_" +
+					name.substring(0, Math.min(80, name.length())) + ".c";
+				Files.writeString(code.resolve(file), result.code());
+			}
+			files.put(function.getEntryPoint(), file);
+		}
+		JsonObject o = new JsonObject();
+		o.addProperty("directory", folder.toString());
+		o.addProperty("functions", functions.size());
+		o.addProperty("written", files.values().stream().filter(file -> !file.isEmpty()).count());
+		o.addProperty("waiting", functions.size() - files.size());
+		if (files.size() < functions.size()) {
+			return o;
+		}
 		try (PrintWriter index = writer(folder.resolve("functions.tsv"))) {
 			index.println("address\tname\tsize\treferences\tsignature\tfile");
 			for (Function function : functions) {
-				Decompiled result = results.get(function.getEntryPoint());
-				String file = "";
-				if (result != null && result.code() != null) {
-					// Names come from the program being studied, so only plain characters are kept.
-					String name = function.getName().replaceAll("[^A-Za-z0-9_]", "_");
-					file = function.getEntryPoint().toString().replaceAll("[^A-Za-z0-9_]", "_") +
-						"_" + name.substring(0, Math.min(80, name.length())) + ".c";
-					Files.writeString(code.resolve(file), result.code());
-					written++;
-				}
 				SizedFunction f = sized(program, function);
 				index.println(String.join("\t", function.getEntryPoint().toString(),
 					function.getName(true), Long.toString(f.size()),
 					Integer.toString(f.references()), function.getPrototypeString(false, false),
-					file));
+					files.get(function.getEntryPoint())));
 			}
 		}
 		int strings = 0;
@@ -1102,10 +1157,7 @@ class AgentTools {
 				strings++;
 			}
 		}
-		JsonObject o = new JsonObject();
-		o.addProperty("directory", folder.toString());
-		o.addProperty("functions", functions.size());
-		o.addProperty("written", written);
+		export = null;
 		o.addProperty("strings", strings);
 		return o;
 	}

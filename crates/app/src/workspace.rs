@@ -3,7 +3,7 @@
 use std::{cell::Cell, path::PathBuf, rc::Rc};
 
 use engine::{
-    AnalysisOption, ListingPage, LoadSpec, Patchable, RowKind, Script, TypeAt, TypeSource,
+    AnalysisOption, DataItem, ListingPage, LoadSpec, Patchable, RowKind, Script, TypeAt, TypeSource,
 };
 use gpui::{
     App, AppContext, ClipboardItem, Context, Entity, FocusHandle, Focusable, InteractiveElement,
@@ -588,6 +588,41 @@ impl Workspace {
                     ("patch.apply", json!({ "address": address, key: text }))
                 });
         });
+    }
+
+    fn save_data(&mut self, _: &SaveData, _: &mut Window, cx: &mut Context<Self>) {
+        let session = self.session.read(cx);
+        let Some(address) = session.cursor().cloned() else {
+            return;
+        };
+        let data = session.request::<DataItem>("data.at", json!({ "address": address }));
+        cx.spawn(async move |this, cx| {
+            let data = match data.await {
+                Ok(data) => data,
+                Err(error) => {
+                    return this.update(cx, |this, cx| {
+                        this.session.update(cx, |session, cx| {
+                            session.notice(Level::Error, error.to_string(), cx);
+                        });
+                    });
+                }
+            };
+            // The name comes from the program, so only plain characters are kept.
+            let name = data
+                .name
+                .replace(|c: char| !c.is_ascii_alphanumeric() && c != '_', "_");
+            let folder = std::env::home_dir().unwrap_or_default();
+            let path = this.update(cx, |_, cx| {
+                cx.prompt_for_new_path(&folder, Some(&format!("{name}.bin")))
+            })?;
+            if let Some(path) = path.await?? {
+                this.update(cx, |this, cx| {
+                    this.session.update(cx, |s, cx| s.save_data(data, path, cx));
+                })?;
+            }
+            anyhow::Ok(())
+        })
+        .detach_and_log_err(cx);
     }
 
     fn save_patched_file(&mut self, _: &SavePatchedFile, _: &mut Window, cx: &mut Context<Self>) {
@@ -1319,6 +1354,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::new_type))
             .on_action(cx.listener(Self::edit_type))
             .on_action(cx.listener(Self::save_patched_file))
+            .on_action(cx.listener(Self::save_data))
             .on_action(cx.listener(Self::new_script))
             .on_action(cx.listener(Self::edit_script))
             .on_action(cx.listener(Self::run_script))

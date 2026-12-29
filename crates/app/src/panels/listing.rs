@@ -13,7 +13,7 @@ use super::{CHARACTER_WIDTH, ROW_HEIGHT, RowScroll, RowView, dock_panel, empty, 
 use crate::{
     actions::{
         CopyAddress, CursorDown, CursorUp, EditComment, PageDown, PageUp, PatchBytes, PatchCode,
-        Rename, SetType, ShowReferences,
+        Rename, SaveData, SetType, ShowReferences,
     },
     palette::Palette,
     session::{Session, SessionEvent},
@@ -429,6 +429,7 @@ impl Render for ListingPanel {
                     .separator()
                     .menu("Patch instruction", Box::new(PatchCode))
                     .menu("Patch bytes", Box::new(PatchBytes))
+                    .menu("Save data to a file…", Box::new(SaveData))
                     .separator()
                     .menu("Show references", Box::new(ShowReferences))
                     .menu("Copy address", Box::new(CopyAddress))
