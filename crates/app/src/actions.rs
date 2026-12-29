@@ -19,6 +19,9 @@ actions!(
         EditComment,
         SetType,
         NewType,
+        PatchCode,
+        PatchBytes,
+        SavePatchedFile,
         ShowReferences,
         ToggleGraph,
         CopyAddress,
@@ -43,6 +46,11 @@ pub struct EditType(pub String);
 #[action(namespace = rustghidra, no_json)]
 pub struct DeleteType(pub String);
 
+/// Puts back the original bytes of the patch at an address.
+#[derive(Action, Clone, PartialEq)]
+#[action(namespace = rustghidra, no_json)]
+pub struct RevertPatch(pub String);
+
 pub fn bind_keys(cx: &mut App) {
     let anywhere = None;
     let code = Some("Listing || Graph || Decompiler");
@@ -65,6 +73,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("x", ShowReferences, code),
         KeyBinding::new("space", ToggleGraph, assembly),
         KeyBinding::new(";", EditComment, assembly),
+        KeyBinding::new("p", PatchCode, assembly),
+        KeyBinding::new("shift-p", PatchBytes, assembly),
         KeyBinding::new("a", Analyze, assembly),
         KeyBinding::new("up", CursorUp, listing),
         KeyBinding::new("down", CursorDown, listing),

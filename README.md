@@ -21,10 +21,11 @@ version for Windows and Linux.
 - Structures, enums and other types, edited as C
 - Functions, symbols, strings, references and bytes, all with filters
 - Rename, retype, comment, undo and redo, saved in a project
+- Patch instructions or bytes, and save a changed copy of the program
 
 ![The graph of a function](docs/graph.png)
 
-Still to come: patching and scripts.
+Still to come: scripts.
 
 ## For AI agents
 
@@ -45,13 +46,14 @@ itself. The window does not have to be open.
 | `list_functions`, `decompile`, `disassemble`, `read_memory` | Read code, many functions in one call |
 | `search`, `find_bytes` | Search names, strings, comments, assembly, decompiled C and bytes |
 | `references`, `call_graph` | Follow what uses what |
-| `edit`, `define_types`, `list_types`, `undo` | Rename, retype, comment and add structures, in batches |
+| `edit`, `define_types`, `list_types`, `undo` | Rename, retype, comment, add structures and patch code, in batches |
+| `save_patched_file` | Write a copy of the program with the patches in it |
 | `export_program` | Write all decompiled C to a folder, to read with ordinary file tools |
 
 Agents keep their work in their own projects, in `%LOCALAPPDATA%\rustGhidra\projects` on Windows and
 `~/.local/share/rustGhidra/projects` on Linux. Open one in the app to see what an agent found, or
 give an agent the path of your own project. Only one of them can have a project open at a time. The
-server never changes the program file, runs the program or opens a network port.
+server never changes the original program file, runs the program or opens a network port.
 
 ## Shortcuts
 
@@ -63,10 +65,18 @@ server never changes the program file, runs the program or opens a network port.
 | Ctrl+Z / Ctrl+Y | Undo / redo | Y | Set a type or signature |
 | A | Analyze | ; | Comment |
 | Space | Listing or graph | X | Show references |
+| P | Patch an instruction | Shift+P | Patch bytes |
 
 Double-click a function in the decompiler to follow it, or a type in the Types tab to edit it. Shift
 and the wheel scroll sideways. In the graph, drag to move around, and hold Ctrl with the wheel to
 zoom.
+
+## Patching
+
+Press P on an instruction and write what should be there instead. Several instructions go on one line
+with a semicolon between them, and room that is left over is filled with NOPs. Patched bytes are red
+in the listing. The Patches tab lists them, takes single ones back and saves a patched copy of the
+program. The original file is never changed. A copy no longer has a valid digital signature.
 
 ## Build it yourself
 

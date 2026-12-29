@@ -13,6 +13,7 @@ use serde_json::json;
 pub struct Palette {
     pub address: Hsla,
     pub bytes: Hsla,
+    pub patched: Hsla,
     pub mnemonic: Hsla,
     pub operand: Hsla,
     pub link: Hsla,
@@ -35,6 +36,7 @@ impl Palette {
         Self {
             address: color(0x6f7f91),
             bytes: color(0x56647a),
+            patched: color(0xe5705f),
             mnemonic: color(0xe2935d),
             operand: color(0xc9d3de),
             link: color(0x7fb8c9),

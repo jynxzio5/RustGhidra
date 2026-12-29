@@ -302,3 +302,116 @@ fn types_survive_editing() {
         engine.shut_down();
     });
 }
+
+/// Needs a sample for an x86 processor.
+#[test]
+#[ignore = "needs a built engine"]
+fn patches_reach_the_saved_file() {
+    let folder = TempFolder::new("patches");
+    let sample = env::var("RUSTGHIDRA_SAMPLE").expect("RUSTGHIDRA_SAMPLE");
+    let (engine, _events) = Engine::start(&Install::find().unwrap(), None).unwrap();
+
+    block_on(async {
+        let project = json!({ "directory": folder.0, "name": "patches" });
+        let _: ProjectInfo = engine.request("project.create", project).await.unwrap();
+        let file = json!({ "file": sample });
+        let imported: Imported = engine.request("import.run", file).await.unwrap();
+        let open = json!({ "path": imported.path });
+        let _: ProgramInfo = engine.request("program.open", open).await.unwrap();
+        let _: AnalysisResult = engine.request("analysis.run", json!({})).await.unwrap();
+        let functions: Rows<Function> = engine.request("functions", json!({})).await.unwrap();
+        let mut large = functions.rows.iter().filter(|f| !f.thunk && f.size > 40);
+        let first = large.next().unwrap().address.clone();
+        let second = large.next().unwrap().address.clone();
+
+        let at = async |address: &str| -> Patchable {
+            let at = json!({ "address": address });
+            engine.request("patch.at", at).await.unwrap()
+        };
+        let patch = async |address: &str, key: &str, text: &str| -> Result<Patched> {
+            let params = json!({ "address": address, key: text });
+            engine.request("patch.apply", params).await
+        };
+        let patches = async || -> Vec<Patch> {
+            let patches: Rows<Patch> = engine.request("patches", json!({})).await.unwrap();
+            patches.rows
+        };
+        let save = async |name: &str, replace: bool| -> Result<PatchedFile> {
+            let params = json!({ "file": folder.0.join(name), "replace": replace });
+            engine.request("patch.save", params).await
+        };
+        let original = fs::read(&sample).unwrap();
+        let written = |name: &str| fs::read(folder.0.join(name)).unwrap();
+
+        // Without patches the copy equals the file that was imported.
+        assert!(save("same", false).await.unwrap().patches.is_empty());
+        assert!(written("same") == original);
+
+        // Case and spacing do not matter, and whole instructions are replaced.
+        let before = at(&first).await;
+        patch(&first, "assembly", "xor eax, eax; ret")
+            .await
+            .unwrap();
+        assert_eq!(at(&first).await.assembly.unwrap(), "XOR EAX,EAX");
+        patch(&second, "bytes", "90 c3").await.unwrap();
+        assert_eq!(at(&second).await.assembly.unwrap(), "NOP");
+        let made = patches().await;
+        assert!(made.iter().any(|p| p.address == second), "{made:?}");
+        assert!(made.iter().all(|p| p.caution.is_none()), "{made:?}");
+
+        let saved = save("patched", false).await.unwrap();
+        assert_eq!((saved.patches.len(), saved.missing), (made.len(), 0));
+        let copy = written("patched");
+        assert_eq!(copy.len(), original.len());
+        let changed = copy.iter().zip(&original).filter(|(a, b)| a != b).count();
+        let listed: Vec<_> = made
+            .iter()
+            .flat_map(|p| p.original.split(' ').zip(p.patched.split(' ')))
+            .collect();
+        assert!(listed.iter().all(|(old, new)| old != new), "{made:?}");
+        assert_eq!(changed, listed.len());
+
+        // Nothing is overwritten unasked, and the imported file never.
+        let refused = |result: Result<PatchedFile>| match result {
+            Err(Error::Refused { kind, .. }) => kind,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(refused(save("patched", false).await), "exists");
+        save("patched", true).await.unwrap();
+        assert_eq!(refused(save("no/folder", false).await), "rejected");
+        let over = json!({ "file": sample, "replace": true });
+        assert_eq!(
+            refused(engine.request("patch.save", over).await),
+            "rejected"
+        );
+        assert!(fs::read(&sample).unwrap() == original);
+
+        // Mistakes change nothing.
+        for (key, text) in [
+            ("assembly", "fly away"),
+            ("assembly", "mov [rax], 1"),
+            ("assembly", ""),
+            ("bytes", "9"),
+            ("bytes", "no"),
+        ] {
+            assert!(patch(&first, key, text).await.is_err(), "{text}");
+        }
+        assert_eq!(patches().await.len(), made.len());
+
+        // Reverting works row by row, and leaves the original program.
+        for made in &made {
+            let revert = json!({ "address": made.address });
+            let _: Patched = engine.request("patch.revert", revert).await.unwrap();
+        }
+        assert!(patches().await.is_empty());
+        let after = at(&first).await;
+        assert_eq!(
+            (after.assembly, after.bytes),
+            (before.assembly, before.bytes)
+        );
+        save("back", false).await.unwrap();
+        assert!(written("back") == original);
+        let _: EditState = engine.request("edit.undo", json!({})).await.unwrap();
+        assert_eq!(patches().await.len(), 1);
+    });
+}

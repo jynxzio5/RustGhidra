@@ -19,7 +19,7 @@ use serde_json::json;
 
 use super::{dock_panel, empty, listing::mono};
 use crate::{
-    actions::{CopyAddress, EditComment, Rename, SetType, ShowReferences},
+    actions::{CopyAddress, EditComment, PatchBytes, PatchCode, Rename, SetType, ShowReferences},
     graph_layout::{Layout, layout},
     palette::Palette,
     session::{Session, SessionEvent},
@@ -629,6 +629,9 @@ impl Render for GraphPanel {
                 menu.menu("Rename or add label", Box::new(Rename))
                     .menu("Edit comment", Box::new(EditComment))
                     .menu("Set type or signature", Box::new(SetType))
+                    .separator()
+                    .menu("Patch instruction", Box::new(PatchCode))
+                    .menu("Patch bytes", Box::new(PatchBytes))
                     .separator()
                     .menu("Show references", Box::new(ShowReferences))
                     .menu("Copy address", Box::new(CopyAddress))

@@ -150,7 +150,7 @@ fn an_agent_can_study_and_improve_a_program() {
 
     let tools = agent.request("tools/list", json!({}));
     let tools = tools["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 16);
+    assert_eq!(tools.len(), 17);
     for tool in tools {
         assert_eq!(tool["inputSchema"]["type"], "object", "{tool}");
         assert!(tool["annotations"]["readOnlyHint"].is_boolean(), "{tool}");
@@ -269,6 +269,24 @@ fn an_agent_can_study_and_improve_a_program() {
         "{shown}"
     );
     assert!(agent.call("edit", json!({})).is_err());
+
+    let patched = folder.0.join("patched");
+    let edit = json!({ "patches": [
+        { "address": "study_me", "assembly": "xor eax, eax; ret" },
+        { "address": "study_me", "assembly": "fly away" },
+    ] });
+    let report = agent.call("edit", edit).unwrap();
+    assert!(
+        report.starts_with("Applied and saved: 1. Failed: 1."),
+        "{report}"
+    );
+    let save = json!({ "file": patched });
+    let saved = agent.call("save_patched_file", save.clone()).unwrap();
+    assert!(saved.contains(" -> ") && !saved.contains("NOT"), "{saved}");
+    let (copy, original) = (fs::read(&patched).unwrap(), fs::read(&sample).unwrap());
+    assert!(copy.len() == original.len() && copy != original);
+    assert!(agent.call("save_patched_file", save).is_err());
+    agent.call("undo", json!({})).unwrap();
 
     let export = folder.0.join("export");
     let export_to = json!({ "directory": export });

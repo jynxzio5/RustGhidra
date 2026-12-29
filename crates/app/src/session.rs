@@ -4,7 +4,7 @@ use std::{path::PathBuf, rc::Rc};
 
 use engine::{
     AnalysisResult, EditState, Engine, EngineInfo, Error, Event, Imported, Install, Location,
-    ProgramInfo, Progress, ProjectInfo,
+    Patched, PatchedFile, ProgramInfo, Progress, ProjectInfo,
 };
 use futures::StreamExt;
 use gpui::{App, AppContext, Context, Entity, EventEmitter, SharedString, TaskExt};
@@ -397,6 +397,45 @@ impl Session {
             anyhow::Ok(())
         })
         .detach_and_log_err(cx);
+    }
+
+    /// Puts back the original bytes of the patch that starts at an address.
+    pub fn revert_patch(&mut self, address: String, cx: &mut Context_) {
+        let params = json!({ "address": address });
+        self.run_job(
+            "Reverting",
+            "patch.revert",
+            params,
+            cx,
+            |this, done: Patched, cx| this.notice(Level::Info, done.message, cx),
+        );
+    }
+
+    /// Writes a copy of the program file with the patches in it.
+    pub fn save_patched(&mut self, file: PathBuf, cx: &mut Context_) {
+        // The system's own dialog has asked about replacing a file.
+        let params = json!({ "file": file, "replace": true });
+        self.run_job(
+            "Writing the patched file",
+            "patch.save",
+            params,
+            cx,
+            move |this, saved: PatchedFile, cx| {
+                let text = match saved.patches.len() {
+                    0 => format!("Wrote {}, without any patches", saved.file),
+                    1 => format!("Wrote {} with 1 patch", saved.file),
+                    count => format!("Wrote {} with {count} patches", saved.file),
+                };
+                this.notice(Level::Info, text, cx);
+                if saved.missing > 0 {
+                    let text = format!(
+                        "{} changed bytes could not be put in the file. The Patches tab says why.",
+                        saved.missing
+                    );
+                    this.notice(Level::Error, text, cx);
+                }
+            },
+        );
     }
 
     /// The address the cursor is on.

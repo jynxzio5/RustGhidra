@@ -66,6 +66,7 @@ class AgentTools {
 	}
 
 	private final Session session;
+	private final PatchTools patches;
 
 	// Used only on the job lane.
 	private final Map<Address, Decompiled> cache = new HashMap<>();
@@ -73,8 +74,9 @@ class AgentTools {
 	private long cacheModification;
 	private long cachedCharacters;
 
-	AgentTools(Session session) {
+	AgentTools(Session session, PatchTools patches) {
 		this.session = session;
+		this.patches = patches;
 	}
 
 	Map<String, Route> routes() {
@@ -926,6 +928,8 @@ class AgentTools {
 				DataType type = TypeTools.applyData(program, address, string(item, "type"));
 				return address + " is now " + type.getDisplayName();
 			});
+			each(p, "patches", results, item -> patches.patch(program,
+				place(program, places, string(item, "address")), item));
 			each(p, "comments", results, item -> {
 				Address address = place(program, places, string(item, "address"));
 				String kind = has(item, "kind") ? string(item, "kind") : "pre";

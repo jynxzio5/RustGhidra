@@ -12,8 +12,8 @@ use serde_json::json;
 use super::{CHARACTER_WIDTH, ROW_HEIGHT, RowScroll, RowView, dock_panel, empty, row_view};
 use crate::{
     actions::{
-        CopyAddress, CursorDown, CursorUp, EditComment, PageDown, PageUp, Rename, SetType,
-        ShowReferences,
+        CopyAddress, CursorDown, CursorUp, EditComment, PageDown, PageUp, PatchBytes, PatchCode,
+        Rename, SetType, ShowReferences,
     },
     palette::Palette,
     session::{Session, SessionEvent},
@@ -285,7 +285,11 @@ impl ListingPanel {
                 )
                 .child(
                     column(210.)
-                        .text_color(colors.bytes)
+                        .text_color(if row.patched {
+                            colors.patched
+                        } else {
+                            colors.bytes
+                        })
                         .child(spaced(row.bytes.as_deref().unwrap_or_default())),
                 )
                 .child(
@@ -338,8 +342,9 @@ impl ListingPanel {
                     .hover(|style| style.underline())
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                        cx.listener(move |this, _: &MouseDownEvent, window, cx| {
                             cx.stop_propagation();
+                            window.focus(&this.focus, cx);
                             let target = target.clone();
                             this.session
                                 .update(cx, |session, cx| session.navigate(target, cx));
@@ -421,6 +426,9 @@ impl Render for ListingPanel {
                 menu.menu("Rename or add label", Box::new(Rename))
                     .menu("Edit comment", Box::new(EditComment))
                     .menu("Set type or signature", Box::new(SetType))
+                    .separator()
+                    .menu("Patch instruction", Box::new(PatchCode))
+                    .menu("Patch bytes", Box::new(PatchBytes))
                     .separator()
                     .menu("Show references", Box::new(ShowReferences))
                     .menu("Copy address", Box::new(CopyAddress))

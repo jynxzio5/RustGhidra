@@ -2,7 +2,7 @@
 
 use std::{cell::Cell, path::PathBuf, rc::Rc};
 
-use engine::{AnalysisOption, EditState, ListingPage, LoadSpec, RowKind, TypeAt, TypeSource};
+use engine::{AnalysisOption, ListingPage, LoadSpec, Patchable, RowKind, TypeAt, TypeSource};
 use gpui::{
     App, AppContext, ClipboardItem, Context, Entity, FocusHandle, Focusable, InteractiveElement,
     IntoElement, ParentElement, PathPromptOptions, Render, SharedString,
@@ -58,6 +58,7 @@ impl Workspace {
         let types = table(TableKind::Types);
         let strings = table(TableKind::Strings);
         let references = table(TableKind::References);
+        let patches = table(TableKind::Patches);
 
         let (dock, _skin) = DockSkin::dock_area("main", Some(1), window, cx);
         dock.update(cx, |dock, cx| {
@@ -73,7 +74,7 @@ impl Workspace {
             dock.set_dock(DockPlacement::Left, left, window, cx);
             dock.set_dock_size(DockPlacement::Left, px(330.), window, cx);
             let bottom = tab(tab(DockLayout::tabs(), &strings, cx), &references, cx);
-            let bottom = tab(bottom, &hex, cx);
+            let bottom = tab(tab(bottom, &hex, cx), &patches, cx);
             dock.set_dock(DockPlacement::Bottom, bottom, window, cx);
             dock.set_dock_size(DockPlacement::Bottom, px(230.), window, cx);
         });
@@ -364,17 +365,15 @@ impl Workspace {
         if in_decompiler {
             match decompiler.target().cloned() {
                 Some(Target::Variable { function, name, .. }) => {
-                    let variable = name.clone();
-                    ask_for_text("Rename variable", name, window, cx, move |name, cx| {
-                        let params =
-                            json!({ "function": function, "variable": variable, "name": name });
-                        session.update(cx, |s, cx| s.edit("variable.update", params, cx));
+                    let question = Question::new("Rename variable", name.clone());
+                    question.ask(session, window, cx, move |new| {
+                        let params = json!({ "function": function, "variable": name, "name": new });
+                        ("variable.update", params)
                     });
                 }
                 Some(Target::Symbol { address, name }) => {
-                    ask_for_text("Rename symbol", name, window, cx, move |name, cx| {
-                        let params = json!({ "address": address, "name": name });
-                        session.update(cx, |s, cx| s.edit("rename.symbol", params, cx));
+                    Question::new("Rename symbol", name).ask(session, window, cx, move |new| {
+                        ("rename.symbol", json!({ "address": address, "name": new }))
                     });
                 }
                 None => session.update(cx, |session, cx| {
@@ -398,9 +397,8 @@ impl Workspace {
             } else {
                 "Rename"
             };
-            ask_for_text(title, name, window, cx, move |name, cx| {
-                let params = json!({ "address": address, "name": name });
-                session.update(cx, |s, cx| s.edit("rename.symbol", params, cx));
+            Question::new(title, name).ask(session, window, cx, move |name| {
+                ("rename.symbol", json!({ "address": address, "name": name }))
             });
         });
     }
@@ -420,10 +418,10 @@ impl Workspace {
                 name,
                 data_type,
             }) => {
-                let title = format!("Type of {name}");
-                ask_for_text(title, data_type, window, cx, move |text, cx| {
+                let question = Question::new(format!("Type of {name}"), data_type);
+                question.ask(session, window, cx, move |text| {
                     let params = json!({ "function": function, "variable": name, "type": text });
-                    session.update(cx, |s, cx| s.edit("variable.update", params, cx));
+                    ("variable.update", params)
                 });
                 return;
             }
@@ -439,9 +437,8 @@ impl Workspace {
             } else {
                 "Type of this data"
             };
-            ask_for_text(title, now.text, window, cx, move |text, cx| {
-                let params = json!({ "address": address, "text": text });
-                session.update(cx, |s, cx| s.edit("type.apply", params, cx));
+            Question::new(title, now.text).ask(session, window, cx, move |text| {
+                ("type.apply", json!({ "address": address, "text": text }))
             });
         });
     }
@@ -463,6 +460,73 @@ impl Workspace {
         self.when_known(source, window, cx, move |known, window, cx| {
             type_dialog(session, Some((path, known.name)), known.source, window, cx);
         });
+    }
+
+    /// Changes the instruction at the cursor, or with `as_bytes` whatever bytes are there.
+    fn patch(&mut self, as_bytes: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let session = self.session.clone();
+        let Some(address) = session.read(cx).cursor().cloned() else {
+            return;
+        };
+        let params = json!({ "address": address });
+        let now = session
+            .read(cx)
+            .request::<Patchable>("patch.at", params.clone());
+        if !as_bytes {
+            // This takes the engine some seconds the first time, so it starts while people type.
+            let ready = session.read(cx).request::<Value>("patch.prepare", params);
+            cx.background_spawn(async move { ready.await.ok() })
+                .detach();
+        }
+        self.when_known(now, window, cx, move |now, window, cx| {
+            let address = now.address;
+            let (title, text, key, hint) = if as_bytes {
+                (
+                    format!("Bytes at {address}"),
+                    now.bytes,
+                    "bytes",
+                    "Only the copy in the project changes. Use Save patched file to get a new file.",
+                )
+            } else {
+                (
+                    format!("Instruction at {address}"),
+                    now.assembly.unwrap_or_default(),
+                    "assembly",
+                    "Put a semicolon between instructions. Room that is left over is filled with \
+                     NOPs. Only the copy in the project changes.",
+                )
+            };
+            Question::new(title, text)
+                .hint(hint)
+                .ask(session, window, cx, move |text| {
+                    ("patch.apply", json!({ "address": address, key: text }))
+                });
+        });
+    }
+
+    fn save_patched_file(&mut self, _: &SavePatchedFile, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(program) = self.session.read(cx).program.clone() else {
+            return;
+        };
+        let name = std::path::Path::new(&program.name);
+        let part =
+            |part: Option<&std::ffi::OsStr>| part.map(|part| part.to_string_lossy().into_owned());
+        let stem = part(name.file_stem()).unwrap_or_default();
+        let name = match part(name.extension()) {
+            Some(extension) => format!("{stem}-patched.{extension}"),
+            None => format!("{stem}-patched"),
+        };
+        let folder = std::env::home_dir().unwrap_or_default();
+        let path = cx.prompt_for_new_path(&folder, Some(&name));
+        cx.spawn(async move |this, cx| {
+            if let Some(path) = path.await?? {
+                this.update(cx, |this, cx| {
+                    this.session.update(cx, |s, cx| s.save_patched(path, cx));
+                })?;
+            }
+            anyhow::Ok(())
+        })
+        .detach_and_log_err(cx);
     }
 
     /// Continues with an answer from the engine, or shows why there is none.
@@ -494,9 +558,9 @@ impl Workspace {
                 .take_while(|row| row.address == address.as_ref())
                 .find_map(|row| row.comment.clone())
                 .unwrap_or_default();
-            ask_for_text("Comment", comment, window, cx, move |text, cx| {
+            Question::new("Comment", comment).ask(session, window, cx, move |text| {
                 let params = json!({ "address": address, "type": "eol", "text": text });
-                session.update(cx, |s, cx| s.edit("comment.set", params, cx));
+                ("comment.set", params)
             });
         });
     }
@@ -598,6 +662,11 @@ impl Workspace {
                         .separator()
                         .menu_with_enable("Import file…", Box::new(ImportFile), idle && has_project)
                         .menu_with_enable("Save", Box::new(Save), idle && edit.changed)
+                        .menu_with_enable(
+                            "Save patched file…",
+                            Box::new(SavePatchedFile),
+                            idle && has_program,
+                        )
                         .separator()
                         .menu("Quit", Box::new(Quit))
                 }))
@@ -610,6 +679,9 @@ impl Workspace {
                         .menu_with_enable("Set type or signature…", Box::new(SetType), has_program)
                         .separator()
                         .menu_with_enable("New type…", Box::new(NewType), has_program)
+                        .separator()
+                        .menu_with_enable("Patch instruction…", Box::new(PatchCode), has_program)
+                        .menu_with_enable("Patch bytes…", Box::new(PatchBytes), has_program)
                 }))
                 .child(menu_button("Navigate").dropdown_menu(move |menu, _, _| {
                     menu.menu_with_enable("Go to…", Box::new(GoTo), has_program)
@@ -747,57 +819,173 @@ fn prompt_for_file(prompt: &'static str, cx: &App) -> ChosenPaths {
     })
 }
 
-/// Asks for one line of text. Enter accepts it.
-fn ask_for_text(
-    title: impl Into<SharedString>,
-    initial: String,
+/// A line of text to change.
+struct Question {
+    title: SharedString,
+    now: String,
+    hint: Option<&'static str>,
+}
+
+/// Where a dialog is with sending its answer to the engine.
+#[derive(Default)]
+struct Sending {
+    busy: bool,
+    problem: Option<SharedString>,
+}
+
+impl Question {
+    fn new(title: impl Into<SharedString>, now: String) -> Self {
+        Self {
+            title: title.into(),
+            now,
+            hint: None,
+        }
+    }
+
+    fn hint(mut self, hint: &'static str) -> Self {
+        self.hint = Some(hint);
+        self
+    }
+
+    /// Shows the question. Enter sends the request that `request` makes of the answer.
+    fn ask(
+        self,
+        session: Entity<Session>,
+        window: &mut Window,
+        cx: &mut App,
+        request: impl Fn(String) -> (&'static str, Value) + 'static,
+    ) {
+        let input = cx.new(|cx| InputState::new(window, cx).default_value(self.now.clone()));
+        let sending = cx.new(|_| Sending::default());
+        let first_time = Cell::new(true);
+        let request = Rc::new(request);
+        window.open_dialog(cx, move |dialog, window, cx| {
+            if first_time.replace(false) {
+                input.update(cx, |input, cx| {
+                    input.focus(window, cx);
+                    input.select_all(window, cx);
+                });
+            }
+            let submit = {
+                let (session, sending, request) =
+                    (session.clone(), sending.clone(), request.clone());
+                let (input, now) = (input.clone(), self.now.clone());
+                move |window: &mut Window, cx: &mut App| {
+                    let text = input.read(cx).value().trim().to_string();
+                    if text == now {
+                        window.close_dialog(cx);
+                    } else {
+                        let (method, params) = request(text);
+                        send(&session, &sending, method, params, window, cx);
+                    }
+                }
+            };
+            let on_enter = submit.clone();
+            dialog
+                .title(self.title.clone())
+                .child(
+                    div()
+                        .v_flex()
+                        .gap_2()
+                        .child(Input::new(&input))
+                        .children(self.hint.map(|hint| {
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(hint)
+                        }))
+                        .children(problem(&sending, cx)),
+                )
+                .on_ok(move |_, window, cx| {
+                    on_enter(window, cx);
+                    // It closes when the engine has accepted the answer.
+                    false
+                })
+                .footer(dialog_buttons("OK", &sending, cx, submit))
+        });
+    }
+}
+
+/// Sends a change to the engine. The dialog closes if it is accepted. If not, it says why and keeps
+/// what was written, so it can be corrected.
+fn send(
+    session: &Entity<Session>,
+    sending: &Entity<Sending>,
+    method: &'static str,
+    params: Value,
     window: &mut Window,
     cx: &mut App,
-    accept: impl Fn(String, &mut App) + 'static,
 ) {
-    let title = title.into();
-    let input = cx.new(|cx| InputState::new(window, cx).default_value(initial.clone()));
-    let first_time = Cell::new(true);
-    let accept = Rc::new(accept);
-    window.open_dialog(cx, move |dialog, window, cx| {
-        if first_time.replace(false) {
-            input.update(cx, |input, cx| {
-                input.focus(window, cx);
-                input.select_all(window, cx);
-            });
-        }
-        let submit = {
-            let (input, accept, initial) = (input.clone(), accept.clone(), initial.clone());
-            move |cx: &mut App| {
-                let text = input.read(cx).value().trim().to_string();
-                if text != initial {
-                    accept(text, cx);
-                }
-            }
+    if sending.read(cx).busy {
+        return;
+    }
+    let answer = session.read(cx).request::<Value>(method, params);
+    sending.update(cx, |sending, _| {
+        *sending = Sending {
+            busy: true,
+            problem: None,
         };
-        let on_enter = submit.clone();
-        dialog
-            .title(title.clone())
-            .child(Input::new(&input))
-            .on_ok(move |_, _, cx| {
-                on_enter(cx);
-                true
-            })
-            .footer(
-                DialogFooter::new()
-                    .child(
-                        Button::new("cancel")
-                            .label("Cancel")
-                            .on_click(|_, window, cx| window.close_dialog(cx)),
-                    )
-                    .child(Button::new("ok").primary().label("OK").on_click(
-                        move |_, window, cx| {
-                            window.close_dialog(cx);
-                            submit(cx);
-                        },
-                    )),
-            )
     });
+    window.refresh();
+    let (session, sending) = (session.clone(), sending.downgrade());
+    window
+        .spawn(cx, async move |cx| {
+            let answer = answer.await;
+            cx.update(|window, cx| {
+                let problem = match answer {
+                    Ok(done) => {
+                        if let Some(message) = done["message"].as_str() {
+                            let message = message.to_string();
+                            session.update(cx, |s, cx| s.notice(Level::Info, message, cx));
+                        }
+                        // The dialog may have been cancelled in the meantime.
+                        if sending.upgrade().is_some() {
+                            window.close_dialog(cx);
+                        }
+                        None
+                    }
+                    Err(error) => Some(SharedString::from(error.to_string())),
+                };
+                let shown = sending.update(cx, |sending, _| {
+                    *sending = Sending {
+                        busy: false,
+                        problem: problem.clone(),
+                    };
+                });
+                if let (Err(_), Some(problem)) = (shown, problem) {
+                    session.update(cx, |s, cx| s.notice(Level::Error, problem, cx));
+                }
+                window.refresh();
+            })
+        })
+        .detach_and_log_err(cx);
+}
+
+fn problem(sending: &Entity<Sending>, cx: &App) -> Option<impl IntoElement> {
+    let problem = sending.read(cx).problem.clone()?;
+    Some(div().text_sm().text_color(cx.theme().danger).child(problem))
+}
+
+fn dialog_buttons(
+    accept: &'static str,
+    sending: &Entity<Sending>,
+    cx: &App,
+    submit: impl Fn(&mut Window, &mut App) + 'static,
+) -> DialogFooter {
+    let busy = sending.read(cx).busy;
+    DialogFooter::new()
+        .child(
+            Button::new("cancel")
+                .label("Cancel")
+                .on_click(|_, window, cx| window.close_dialog(cx)),
+        )
+        .child(
+            Button::new("accept")
+                .primary()
+                .label(if busy { "Working…" } else { accept })
+                .disabled(busy)
+                .on_click(move |_, window, cx| submit(window, cx)),
+        )
 }
 
 /// Edits types as C. `known` is the path and name of the type to change, if it is not a new one.
@@ -813,7 +1001,7 @@ fn type_dialog(
             .language("c")
             .default_value(source)
     });
-    let problem = cx.new(|_| None::<SharedString>);
+    let sending = cx.new(|_| Sending::default());
     let first_time = Cell::new(true);
     window.open_dialog(cx, move |dialog, window, cx| {
         if first_time.replace(false) {
@@ -824,30 +1012,14 @@ fn type_dialog(
             None => "New type".into(),
         };
         let save = {
-            let (session, editor, problem) = (session.clone(), editor.clone(), problem.clone());
+            let (session, editor, sending) = (session.clone(), editor.clone(), sending.clone());
             let path = known.as_ref().map(|(path, _)| path.clone());
             move |window: &mut Window, cx: &mut App| {
                 let mut params = json!({ "source": editor.read(cx).value().to_string() });
                 if let Some(path) = &path {
                     params["path"] = json!(path);
                 }
-                let answer = session.read(cx).request::<EditState>("type.define", params);
-                let problem = problem.clone();
-                window
-                    .spawn(cx, async move |cx| {
-                        let answer = answer.await;
-                        cx.update(|window, cx| match answer {
-                            Ok(_) => window.close_dialog(cx),
-                            // Keep the text, so it can be corrected.
-                            Err(error) => {
-                                problem.update(cx, |problem, _| {
-                                    *problem = Some(error.to_string().into());
-                                });
-                                window.refresh();
-                            }
-                        })
-                    })
-                    .detach_and_log_err(cx);
+                send(&session, &sending, "type.define", params, window, cx);
             }
         };
         dialog
@@ -859,27 +1031,9 @@ fn type_dialog(
                     .v_flex()
                     .gap_2()
                     .child(Editor::new(&editor).h(px(400.)))
-                    .children(
-                        problem
-                            .read(cx)
-                            .clone()
-                            .map(|text| div().text_sm().text_color(cx.theme().danger).child(text)),
-                    ),
+                    .children(problem(&sending, cx)),
             )
-            .footer(
-                DialogFooter::new()
-                    .child(
-                        Button::new("cancel")
-                            .label("Cancel")
-                            .on_click(|_, window, cx| window.close_dialog(cx)),
-                    )
-                    .child(
-                        Button::new("save")
-                            .primary()
-                            .label("Save")
-                            .on_click(move |_, window, cx| save(window, cx)),
-                    ),
-            )
+            .footer(dialog_buttons("Save", &sending, cx, save))
     });
 }
 
@@ -1016,6 +1170,13 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::set_type))
             .on_action(cx.listener(Self::new_type))
             .on_action(cx.listener(Self::edit_type))
+            .on_action(cx.listener(Self::save_patched_file))
+            .on_action(cx.listener(|this, _: &PatchCode, window, cx| this.patch(false, window, cx)))
+            .on_action(cx.listener(|this, _: &PatchBytes, window, cx| this.patch(true, window, cx)))
+            .on_action(cx.listener(|this, action: &RevertPatch, _, cx| {
+                let address = action.0.clone();
+                this.session.update(cx, |s, cx| s.revert_patch(address, cx));
+            }))
             .on_action(cx.listener(|this, action: &DeleteType, _, cx| {
                 let params = json!({ "path": action.0 });
                 this.session

@@ -123,7 +123,9 @@ class Session {
 		r.put("edit.undo", query((p, m) -> undoOrRedo(true)));
 		r.put("edit.redo", query((p, m) -> undoOrRedo(false)));
 		r.putAll(new TypeTools(this).routes());
-		r.putAll(new AgentTools(this).routes());
+		PatchTools patches = new PatchTools(this);
+		r.putAll(patches.routes());
+		r.putAll(new AgentTools(this, patches).routes());
 		return r;
 	}
 
@@ -599,6 +601,8 @@ class Session {
 		}
 		o.addProperty("bytes", hex(program, address, Math.min(unit.getLength(), MAX_BYTES_PER_ROW)));
 		o.addProperty("comment", unit.getComment(CommentType.EOL));
+		o.addProperty("patched",
+			PatchTools.isPatched(program, unit.getMinAddress(), unit.getMaxAddress()));
 		JsonArray operands = new JsonArray();
 		if (unit instanceof Data data) {
 			o.addProperty("code", false);

@@ -2,6 +2,7 @@
 
 use std::{path::absolute, sync::Arc};
 
+use engine::PatchedFile;
 use rmcp::{
     ServerHandler,
     handler::server::wrapper::Parameters,
@@ -252,6 +253,16 @@ pub struct Rename {
 }
 
 #[derive(Deserialize, Serialize, JsonSchema)]
+pub struct CodePatch {
+    address: String,
+    /// New instructions, written the way disassemble shows them, with ; between them. Room that is
+    /// left over in the last instruction they replace is filled with NOPs.
+    assembly: Option<String>,
+    /// New bytes instead, in hexadecimal: "90 90 c3".
+    bytes: Option<String>,
+}
+
+#[derive(Deserialize, Serialize, JsonSchema)]
 pub struct Edit {
     /// Make functions where analysis found none.
     create_functions: Option<Vec<NewFunction>>,
@@ -262,6 +273,14 @@ pub struct Edit {
     data: Option<Vec<DataType>>,
     comments: Option<Vec<Comment>>,
     renames: Option<Vec<Rename>>,
+    /// Change instructions or data. save_patched_file then writes a program with these changes.
+    patches: Option<Vec<CodePatch>>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct SavePatched {
+    /// Where to write it. There must be no file there yet.
+    file: String,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -482,7 +501,7 @@ impl Tools {
 
     #[tool(
         description = "Improve the program: rename, retype, comment, set signatures, create \
-                       functions. Give all changes in one call. Every name in the call means what \
+                       functions, patch code. Give all changes in one call. Every name in the call means what \
                        it meant before the call. Changes are saved, a change that fails does not \
                        stop the others, and undo takes back the whole call. The program file \
                        itself is never modified.",
@@ -522,6 +541,23 @@ impl Tools {
         }
         let undone: Undone = self.ask_when_ready("agent.undo", json!({})).await?;
         Ok(format!("Undone and saved: {}", undone.undone))
+    }
+
+    #[tool(
+        description = "Write a copy of the program file with the patches made with edit in it, \
+                       and list them. The original file stays as it is.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn save_patched_file(&self, Parameters(save): Parameters<SavePatched>) -> Outcome {
+        let file = absolute(&save.file).map_err(|e| e.to_string())?;
+        let saved: PatchedFile = self
+            .ask_when_ready("patch.save", json!({ "file": file }))
+            .await?;
+        Ok(text::patched(&saved))
     }
 
     #[tool(

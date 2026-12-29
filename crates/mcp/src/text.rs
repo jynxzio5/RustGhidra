@@ -2,7 +2,7 @@
 
 use std::fmt::Write;
 
-use engine::ProgramInfo;
+use engine::{PatchedFile, ProgramInfo};
 use serde::Deserialize;
 
 /// About as much as common agents accept from one call.
@@ -584,6 +584,34 @@ pub fn types(types: &Types) -> String {
         }
     }
     page.finish("Use a narrower filter.")
+}
+
+pub fn patched(saved: &PatchedFile) -> String {
+    let mut page = Page::new(match saved.patches.len() {
+        0 => format!(
+            "Wrote {}. Nothing is patched, so it equals the original.",
+            saved.file
+        ),
+        count => format!("Wrote {}. Places patched: {count}.", saved.file),
+    });
+    if saved.missing > 0 {
+        page.line(format!(
+            "{} changed bytes could NOT be put in the file.",
+            saved.missing
+        ));
+    }
+    for patch in &saved.patches {
+        let caution = patch.caution.as_deref();
+        page.line(one_line(&format!(
+            "  {} {}: {} -> {}{}",
+            patch.address,
+            patch.text,
+            patch.original,
+            patch.patched,
+            caution.map_or_else(String::new, |caution| format!(" (careful: {caution})")),
+        )));
+    }
+    page.finish("They are all in the file.")
 }
 
 pub fn edits(results: &[EditResult]) -> String {

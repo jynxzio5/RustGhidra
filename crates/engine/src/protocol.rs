@@ -189,6 +189,9 @@ pub struct ListingRow {
     pub operands: Vec<Operand>,
     #[serde(default)]
     pub comment: Option<String>,
+    /// Whether any of its bytes differ from the imported file.
+    #[serde(default)]
+    pub patched: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -295,6 +298,44 @@ pub struct DefinedString {
     #[serde(rename = "type")]
     pub kind: String,
     pub length: usize,
+}
+
+/// What is at an address, as text to edit.
+#[derive(Clone, Debug, Deserialize)]
+pub struct Patchable {
+    /// Where the instruction or data starts.
+    pub address: String,
+    pub assembly: Option<String>,
+    pub bytes: String,
+}
+
+/// What a change to instructions or bytes did.
+#[derive(Clone, Debug, Deserialize)]
+pub struct Patched {
+    pub message: String,
+}
+
+/// Neighbouring bytes that differ from the imported file.
+#[derive(Clone, Debug, Deserialize)]
+pub struct Patch {
+    pub address: String,
+    pub length: u64,
+    pub original: String,
+    pub patched: String,
+    pub text: String,
+    pub function: String,
+    /// Why it may not work in a saved copy of the program file.
+    pub caution: Option<String>,
+}
+
+/// A copy of the program file with the patches in it.
+#[derive(Clone, Debug, Deserialize)]
+pub struct PatchedFile {
+    pub file: String,
+    #[serde(rename = "rows")]
+    pub patches: Vec<Patch>,
+    /// How many changed bytes could not be put in the file.
+    pub missing: usize,
 }
 
 #[derive(Clone, Debug, Deserialize)]

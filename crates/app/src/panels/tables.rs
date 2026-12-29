@@ -1,13 +1,13 @@
 use std::cmp::Ordering;
 
-use engine::{DataType, DefinedString, Function, Rows, Symbol, Xref};
+use engine::{DataType, DefinedString, Function, Patch, Rows, Symbol, Xref};
 use gpui::{
-    App, AppContext, Context, Entity, FocusHandle, InteractiveElement, IntoElement, ParentElement,
-    Render, SharedString, Styled, Task, Window, div, px,
+    Action, AnyElement, App, AppContext, Context, Entity, FocusHandle, InteractiveElement,
+    IntoElement, ParentElement, Render, SharedString, Styled, Task, Window, div, px,
 };
 use gpui_component::{
     ActiveTheme, Disableable, Sizable, StyledExt,
-    button::{Button, ButtonVariants},
+    button::Button,
     h_flex,
     input::{Input, InputEvent, InputState},
     table::{Column, ColumnSort, DataTable, TableDelegate, TableEvent, TableState},
@@ -16,7 +16,7 @@ use serde_json::json;
 
 use super::{dock_panel, empty, listing::mono};
 use crate::{
-    actions::{DeleteType, EditType, NewType},
+    actions::{DeleteType, EditType, NewType, RevertPatch, SavePatchedFile},
     session::{Session, SessionEvent},
 };
 
@@ -27,6 +27,7 @@ pub enum TableKind {
     Types,
     Strings,
     References,
+    Patches,
 }
 
 impl TableKind {
@@ -37,6 +38,7 @@ impl TableKind {
             Self::Types => "Types",
             Self::Strings => "Strings",
             Self::References => "References",
+            Self::Patches => "Patches",
         }
     }
 
@@ -73,6 +75,14 @@ impl TableKind {
                 ("Function", 220.),
                 ("Type", 170.),
                 ("Instruction", 420.),
+            ],
+            Self::Patches => &[
+                ("Address", 130.),
+                ("Original", 200.),
+                ("Patched", 200.),
+                ("Now", 320.),
+                ("Function", 220.),
+                ("Careful", 420.),
             ],
         }
     }
@@ -198,6 +208,20 @@ fn reference_row(x: Xref) -> Row {
     )
 }
 
+fn patch_row(p: Patch) -> Row {
+    Row::new(
+        &p.address,
+        vec![
+            text(p.address.clone()),
+            text(p.original),
+            text(p.patched),
+            text(p.text),
+            text(p.function),
+            text(p.caution.unwrap_or_default()),
+        ],
+    )
+}
+
 struct Delegate {
     kind: TableKind,
     rows: Vec<Row>,
@@ -288,7 +312,7 @@ pub struct TablePanel {
     error: Option<SharedString>,
     /// For references: the address they lead to.
     subject: Option<SharedString>,
-    /// For types: the path of the selected one.
+    /// The address or path of the selected row.
     selected: Option<SharedString>,
     load: Option<Task<()>>,
 }
@@ -337,11 +361,10 @@ impl TablePanel {
             };
             let place = delegate.rows[row].address.clone();
             if delegate.kind != TableKind::Types {
+                let address = place.clone();
                 this.session
-                    .update(cx, |session, cx| session.navigate(place, cx));
-                return;
-            }
-            if matches!(event, TableEvent::DoubleClickedRow(_)) {
+                    .update(cx, |session, cx| session.navigate(address, cx));
+            } else if matches!(event, TableEvent::DoubleClickedRow(_)) {
                 window.dispatch_action(Box::new(EditType(place.to_string())), cx);
             }
             this.selected = Some(place);
@@ -392,6 +415,7 @@ impl TablePanel {
             TableKind::Functions => self.fetch("functions", json!({}), function_row, cx),
             TableKind::Symbols => self.fetch("symbols", json!({}), symbol_row, cx),
             TableKind::Types => self.fetch("types", json!({}), type_row, cx),
+            TableKind::Patches => self.fetch("patches", json!({}), patch_row, cx),
             TableKind::Strings => self.fetch("strings", json!({}), string_row, cx),
             TableKind::References => match self.subject.clone() {
                 Some(address) => {
@@ -443,40 +467,48 @@ impl TablePanel {
     }
 }
 
-/// Buttons for the types list. `selected` is the path of the selected type.
-fn type_buttons(open: bool, selected: Option<SharedString>) -> impl IntoElement {
-    let button = |id: &'static str, label: &'static str| Button::new(id).label(label).xsmall();
-    let path = selected.clone().unwrap_or_default().to_string();
-    let (edit, delete) = (EditType(path.clone()), DeleteType(path));
-    h_flex()
-        .gap_1()
-        .child(
-            button("new-type", "New")
-                .disabled(!open)
-                .on_click(|_, window, cx| window.dispatch_action(Box::new(NewType), cx)),
-        )
-        .child(
-            button("edit-type", "Edit")
-                .disabled(selected.is_none())
-                .on_click(move |_, window, cx| window.dispatch_action(Box::new(edit.clone()), cx)),
-        )
-        .child(
-            button("delete-type", "Delete")
-                .ghost()
-                .disabled(selected.is_none())
+/// The buttons beside the filter: a label, and what it does if that is possible now.
+fn buttons(kind: TableKind, open: bool, selected: Option<&SharedString>) -> Vec<AnyElement> {
+    let selected = selected.map(ToString::to_string);
+    let on_selected = |action: fn(String) -> Box<dyn Action>| selected.clone().map(action);
+    let always = |action: Box<dyn Action>| open.then_some(action);
+    let choices = match kind {
+        TableKind::Types => vec![
+            ("New", always(Box::new(NewType))),
+            ("Edit", on_selected(|path| Box::new(EditType(path)))),
+            ("Delete", on_selected(|path| Box::new(DeleteType(path)))),
+        ],
+        TableKind::Patches => vec![
+            (
+                "Revert",
+                on_selected(|address| Box::new(RevertPatch(address))),
+            ),
+            ("Save patched file…", always(Box::new(SavePatchedFile))),
+        ],
+        _ => vec![],
+    };
+    choices
+        .into_iter()
+        .map(|(label, action)| {
+            Button::new(label)
+                .label(label)
+                .xsmall()
+                .disabled(action.is_none())
                 .on_click(move |_, window, cx| {
-                    window.dispatch_action(Box::new(delete.clone()), cx);
-                }),
-        )
+                    if let Some(action) = &action {
+                        window.dispatch_action(action.boxed_clone(), cx);
+                    }
+                })
+                .into_any_element()
+        })
+        .collect()
 }
 
 impl Render for TablePanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let delegate = self.table.read(cx).delegate();
-        let buttons = (delegate.kind == TableKind::Types).then(|| {
-            let open = self.session.read(cx).program.is_some();
-            type_buttons(open, self.selected.clone())
-        });
+        let open = self.session.read(cx).program.is_some();
+        let buttons = buttons(delegate.kind, open, self.selected.as_ref());
         let (shown, total) = (delegate.shown.len(), delegate.rows.len());
         let count = match (shown == total, self.truncated) {
             (true, false) => format!("{total}"),
@@ -491,6 +523,7 @@ impl Render for TablePanel {
                 (TableKind::References, _) if self.subject.is_none() => {
                     "Press X in the listing to see what refers to the cursor"
                 }
+                (TableKind::Patches, _) => "Press P in the listing to change an instruction",
                 _ => "Nothing here",
             };
             empty(hint, cx).into_any_element()
