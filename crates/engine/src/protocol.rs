@@ -31,6 +31,12 @@ pub enum Event {
     /// The open program was edited, undone, redone or analyzed.
     #[serde(rename = "program.changed")]
     ProgramChanged(EditState),
+    /// A running script has printed something.
+    #[serde(rename = "script.output")]
+    ScriptOutput { text: String },
+    /// A script was saved.
+    #[serde(rename = "scripts.changed")]
+    ScriptsChanged {},
     /// The process has ended. Sent by this crate, not by the engine.
     #[serde(skip)]
     Stopped { code: Option<i32> },
@@ -298,6 +304,31 @@ pub struct DefinedString {
     #[serde(rename = "type")]
     pub kind: String,
     pub length: usize,
+}
+
+/// A script that can be run on the open program.
+#[derive(Clone, Debug, Deserialize)]
+pub struct Script {
+    pub path: String,
+    pub name: String,
+    /// Whether it is in the user's own folder. The others come with the engine.
+    pub own: bool,
+    pub category: String,
+    pub description: String,
+    /// Whether it asks for something, which has to be given as arguments.
+    pub asks: bool,
+    /// Only there when one script is asked for.
+    #[serde(default)]
+    pub source: String,
+}
+
+/// How a script ended. What it changed stays only if there was no problem.
+#[derive(Clone, Debug, Deserialize)]
+pub struct ScriptResult {
+    pub name: String,
+    pub output: String,
+    pub truncated: bool,
+    pub problem: Option<String>,
 }
 
 /// What is at an address, as text to edit.

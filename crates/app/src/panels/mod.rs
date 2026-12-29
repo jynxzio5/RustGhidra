@@ -2,6 +2,7 @@ mod decompiler;
 mod graph;
 mod hex;
 mod listing;
+mod output;
 mod project;
 mod tables;
 
@@ -9,6 +10,7 @@ pub use decompiler::{DecompilerPanel, Target};
 pub use graph::GraphPanel;
 pub use hex::HexPanel;
 pub use listing::ListingPanel;
+pub use output::OutputPanel;
 pub use project::ProjectPanel;
 pub use tables::{TableKind, TablePanel};
 

@@ -19,7 +19,12 @@ struct Agent {
 
 impl Agent {
     fn start(projects: &Path) -> Self {
+        Self::start_with(projects, &[])
+    }
+
+    fn start_with(projects: &Path, arguments: &[&str]) -> Self {
         let mut server = Command::new(env!("CARGO_BIN_EXE_rustghidra-mcp"))
+            .args(arguments)
             .env("RUSTGHIDRA_PROJECTS", projects)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -151,6 +156,8 @@ fn an_agent_can_study_and_improve_a_program() {
     let tools = agent.request("tools/list", json!({}));
     let tools = tools["tools"].as_array().unwrap();
     assert_eq!(tools.len(), 17);
+    // Scripts can do anything, so they are only there for those who ask for them.
+    assert!(!tools.iter().any(|tool| tool["name"] == "run_script"));
     for tool in tools {
         assert_eq!(tool["inputSchema"]["type"], "object", "{tool}");
         assert!(tool["annotations"]["readOnlyHint"].is_boolean(), "{tool}");
@@ -331,4 +338,49 @@ fn an_agent_can_study_and_improve_a_program() {
         );
         next.close();
     }
+}
+
+#[test]
+#[ignore = "needs a prepared engine"]
+fn an_agent_can_run_scripts_if_allowed() {
+    let sample = env::var("RUSTGHIDRA_SAMPLE").expect("RUSTGHIDRA_SAMPLE");
+    let folder =
+        TempFolder(env::temp_dir().join(format!("rustghidra-scripts-{}", std::process::id())));
+    let mut agent = Agent::start_with(&folder.0, &["--scripts"]);
+    let open = json!({ "file": sample, "analyze": false });
+    agent.call("open_program", open.clone()).unwrap();
+
+    let script = |body: &str| {
+        format!(
+            "import ghidra.app.script.GhidraScript;\n\
+             public class Probe extends GhidraScript {{\n\
+             public void run() throws Exception {{\n{body}\n}}\n}}\n"
+        )
+    };
+    let label = "createLabel(currentProgram.getMinAddress(), \"by_script\", true);";
+    let body = format!("{label} println(\"hello \" + getScriptArgs()[0]);");
+    let run = json!({ "source": script(&body), "arguments": ["there"] });
+    let done = agent.call("run_script", run).unwrap();
+    assert!(done.contains("Probe has finished") && done.contains("hello there"));
+    let search = json!({ "pattern": "by_script", "in": ["names"] });
+    let found = agent.call("search", search.clone()).unwrap();
+    assert!(!found.contains("names: nothing"), "{found}");
+
+    let broken = json!({ "source": script("oops") });
+    let broken = agent.call("run_script", broken).unwrap_err();
+    assert!(
+        broken.contains("does not compile") && broken.contains("Probe.java:4"),
+        "{broken}"
+    );
+    assert!(agent.call("run_script", json!({})).is_err());
+
+    // A script that cannot be stopped costs the engine, but none of the work.
+    let endless = "for (long i = 0; ; i++) if (i < 0) println(\"never\");";
+    let endless = json!({ "source": script(endless), "seconds": 1 });
+    let stuck = agent.call("run_script", endless).unwrap_err();
+    assert!(stuck.contains("open_program"), "{stuck}");
+    agent.call("open_program", open).unwrap();
+    let found = agent.call("search", search).unwrap();
+    assert!(!found.contains("names: nothing"), "{found}");
+    agent.close();
 }

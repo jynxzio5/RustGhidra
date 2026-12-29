@@ -40,6 +40,8 @@ fn main() {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitleBar::title_bar_options()),
                 window_min_size: Some(size(px(800.), px(500.))),
+                // Linux finds the icon and the menu entry by this name.
+                app_id: Some("rustghidra".into()),
                 ..Default::default()
             };
             let opened = cx.open_window(options, move |window, cx| {

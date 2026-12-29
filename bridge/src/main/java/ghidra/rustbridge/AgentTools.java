@@ -67,6 +67,7 @@ class AgentTools {
 
 	private final Session session;
 	private final PatchTools patches;
+	private final ScriptTools scripts;
 
 	// Used only on the job lane.
 	private final Map<Address, Decompiled> cache = new HashMap<>();
@@ -74,9 +75,10 @@ class AgentTools {
 	private long cacheModification;
 	private long cachedCharacters;
 
-	AgentTools(Session session, PatchTools patches) {
+	AgentTools(Session session, PatchTools patches, ScriptTools scripts) {
 		this.session = session;
 		this.patches = patches;
+		this.scripts = scripts;
 	}
 
 	Map<String, Route> routes() {
@@ -94,6 +96,12 @@ class AgentTools {
 		r.put("agent.edit", new Route(Lane.JOB, this::edit));
 		r.put("agent.undo", new Route(Lane.JOB, (p, m) -> undo(m)));
 		r.put("agent.define_types", new Route(Lane.JOB, this::defineTypes));
+		r.put("agent.script", new Route(Lane.JOB, (p, m) -> {
+			JsonObject result = scripts.run(p, m);
+			// The work of a script that was stopped has been taken back, and saving still has to work.
+			finish(session.requireProgram(), TaskMonitor.DUMMY);
+			return result;
+		}));
 		r.put("agent.export", new Route(Lane.JOB, this::export));
 		return r;
 	}

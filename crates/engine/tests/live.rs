@@ -415,3 +415,90 @@ fn patches_reach_the_saved_file() {
         assert_eq!(patches().await.len(), 1);
     });
 }
+
+#[test]
+#[ignore = "needs a built engine"]
+fn scripts_run_and_leave_nothing_half_done() {
+    let folder = TempFolder::new("scripts");
+    let sample = env::var("RUSTGHIDRA_SAMPLE").expect("RUSTGHIDRA_SAMPLE");
+    let (engine, mut events) = Engine::start(&Install::find().unwrap(), None).unwrap();
+
+    block_on(async {
+        let project = json!({ "directory": folder.0, "name": "scripts" });
+        let _: ProjectInfo = engine.request("project.create", project).await.unwrap();
+        let file = json!({ "file": sample });
+        let imported: Imported = engine.request("import.run", file).await.unwrap();
+        let open = json!({ "path": imported.path });
+        let program: ProgramInfo = engine.request("program.open", open).await.unwrap();
+        let start = &program.blocks[0].start;
+
+        let script = |body: &str| {
+            format!(
+                "import ghidra.app.script.GhidraScript;\n\
+                 public class Probe extends GhidraScript {{\n\
+                 public void run() throws Exception {{\n{body}\n}}\n}}\n"
+            )
+        };
+        let run = async |body: &str, arguments: &[&str]| -> ScriptResult {
+            let params = json!({ "source": script(body), "arguments": arguments });
+            engine.request("script.run", params).await.unwrap()
+        };
+        let label = |name: &str| format!("createLabel(toAddr(\"{start}\"), \"{name}\", true);");
+        let labels = async || -> Vec<String> {
+            let symbols: Rows<Symbol> = engine.request("symbols", json!({})).await.unwrap();
+            symbols.rows.into_iter().map(|s| s.name).collect()
+        };
+
+        let hello = "println(currentProgram.getName() + \" \" + askString(\"a\", \"b\"));";
+        let ended = run(hello, &["two words"]).await;
+        assert_eq!(ended.problem, None);
+        assert_eq!(ended.output, format!("{} two words\n", program.name));
+        let unanswered = run(hello, &[]).await.problem.unwrap();
+        assert!(unanswered.contains("asks for \"a b\""), "{unanswered}");
+
+        // Mistakes in the code come back with the line they are on.
+        let broken = run("int x = \"text\";", &[]).await;
+        assert!(broken.problem.unwrap().contains("does not compile"));
+        assert!(broken.output.contains("Probe.java:4"), "{}", broken.output);
+
+        // The changes of a script stay together: all of them if it finishes, else none.
+        assert_eq!(run(&label("kept"), &[]).await.problem, None);
+        assert!(labels().await.contains(&"kept".into()));
+        let _: EditState = engine.request("edit.undo", json!({})).await.unwrap();
+        assert!(!labels().await.contains(&"kept".into()));
+        let fails = label("half_done") + "\nthrow new Exception(\"gave up\");";
+        let problem = run(&fails, &[]).await.problem.unwrap();
+        assert!(
+            problem.contains("gave up") && problem.contains("line 5"),
+            "{problem}"
+        );
+        assert!(!labels().await.contains(&"half_done".into()));
+
+        // What it prints arrives while it runs, so it can be stopped as soon as it has begun.
+        while events.try_recv().is_ok() {}
+        let endless =
+            label("endless") + "\nprintln(\"begun\"); while (true) monitor.checkCancelled();";
+        let stop = async {
+            while let Some(event) = events.next().await {
+                if matches!(event, Event::ScriptOutput { text } if text == "begun\n") {
+                    assert!(engine.cancel_job().await.unwrap());
+                    return;
+                }
+            }
+        };
+        let (ended, ()) = futures::join!(run(&endless, &[]), stop);
+        assert!(ended.problem.unwrap().contains("stopped"));
+        assert!(!labels().await.contains(&"endless".into()));
+
+        let scripts: Rows<Script> = engine.request("scripts", json!({})).await.unwrap();
+        let known = scripts
+            .rows
+            .iter()
+            .find(|s| s.name == "ComputeCyclomaticComplexity")
+            .unwrap();
+        assert!(!known.own && !known.asks && !known.description.is_empty());
+        let known = json!({ "script": known.path });
+        let read: Script = engine.request("script.source", known).await.unwrap();
+        assert!(read.source.contains("extends GhidraScript"));
+    });
+}

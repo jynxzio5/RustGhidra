@@ -22,6 +22,7 @@ actions!(
         PatchCode,
         PatchBytes,
         SavePatchedFile,
+        NewScript,
         ShowReferences,
         ToggleGraph,
         CopyAddress,
@@ -50,6 +51,16 @@ pub struct DeleteType(pub String);
 #[derive(Action, Clone, PartialEq)]
 #[action(namespace = rustghidra, no_json)]
 pub struct RevertPatch(pub String);
+
+/// Runs the script at a path.
+#[derive(Action, Clone, PartialEq)]
+#[action(namespace = rustghidra, no_json)]
+pub struct RunScript(pub String);
+
+/// Opens the script at a path for editing.
+#[derive(Action, Clone, PartialEq)]
+#[action(namespace = rustghidra, no_json)]
+pub struct EditScript(pub String);
 
 pub fn bind_keys(cx: &mut App) {
     let anywhere = None;

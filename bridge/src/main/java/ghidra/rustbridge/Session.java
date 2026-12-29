@@ -66,6 +66,7 @@ class Session {
 	}
 
 	private final BiConsumer<String, JsonElement> events;
+	private final ScriptTools scripts = new ScriptTools(this);
 	private final ProjectManager projectManager = new BridgeProjectManager();
 
 	private volatile Project project;
@@ -125,7 +126,8 @@ class Session {
 		r.putAll(new TypeTools(this).routes());
 		PatchTools patches = new PatchTools(this);
 		r.putAll(patches.routes());
-		r.putAll(new AgentTools(this, patches).routes());
+		r.putAll(scripts.routes());
+		r.putAll(new AgentTools(this, patches, scripts).routes());
 		return r;
 	}
 
@@ -349,6 +351,7 @@ class Session {
 	}
 
 	void dispose() {
+		scripts.dispose();
 		Program current = program;
 		program = null;
 		if (current != null) {
@@ -508,7 +511,15 @@ class Session {
 	}
 
 	void changed(Program current) {
-		events.accept("program.changed", editState(current));
+		send("program.changed", editState(current));
+	}
+
+	void send(String event, JsonElement data) {
+		events.accept(event, data);
+	}
+
+	Project project() {
+		return project;
 	}
 
 	//==============================================================================================

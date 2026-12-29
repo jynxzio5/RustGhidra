@@ -41,6 +41,10 @@ def main() -> None:
     # The licences travel with every copy.
     for name in ["LICENSE", "NOTICE", "README.md"]:
         shutil.copy2(TOP / name, folder)
+    if not WINDOWS:
+        shutil.copy2(TOP / "crates/app/icon/icon.svg", folder)
+        menu = shutil.copy2(TOP / "packaging/add-to-menu.sh", folder)
+        os.chmod(menu, 0o755)
     result = archive(folder)
     print(f"{result}: {result.stat().st_size / 1e6:.0f} MB")
 

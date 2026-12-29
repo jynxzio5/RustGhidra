@@ -27,12 +27,13 @@ async fn main() -> anyhow::Result<()> {
         println!(
             "rustghidra-mcp {VERSION}\n\nAI agents start this program themselves. To add it to \
              Claude Code, run:\n\n  claude mcp add rustghidra -- \"{0}\"\n\nIn other agents, add \
-             an MCP server with this command:\n\n  {0}",
+             an MCP server with this command:\n\n  {0}\n\nWith --scripts after it, agents can also run \
+             Ghidra scripts, which can do anything on this computer that you can.",
             program.display()
         );
         return Ok(());
     }
-    let tools = Tools::default();
+    let tools = Tools::new(std::env::args().any(|argument| argument == "--scripts"));
     let session = tools.session();
     tools.serve(stdio()).await?.waiting().await?;
     session.lock().await.shut_down().await;

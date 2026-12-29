@@ -56,7 +56,7 @@ impl ListingPanel {
                 cx.notify();
             }
             SessionEvent::Navigated => this.follow_cursor(cx),
-            SessionEvent::ProjectChanged | SessionEvent::Notice(..) => {}
+            _ => {}
         })
         .detach();
         Self {

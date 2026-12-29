@@ -9,8 +9,8 @@ side by side.
 ## Download
 
 Get the latest version from [Releases](https://github.com/jynxzio5/rustGhidra/releases), unpack it
-and start `rustghidra`. Everything it needs is included. Every push to `main` publishes a new
-version for Windows and Linux.
+and start `rustghidra`. Everything it needs is included. On Linux, `add-to-menu.sh` puts it in the
+applications menu. Every push to `main` publishes a new version for Windows and Linux.
 
 ## What it does
 
@@ -22,10 +22,9 @@ version for Windows and Linux.
 - Functions, symbols, strings, references and bytes, all with filters
 - Rename, retype, comment, undo and redo, saved in a project
 - Patch instructions or bytes, and save a changed copy of the program
+- Run the 270 scripts that come with Ghidra, or write your own in Java
 
 ![The graph of a function](docs/graph.png)
-
-Still to come: scripts.
 
 ## For AI agents
 
@@ -35,6 +34,9 @@ Still to come: scripts.
 ```
 claude mcp add rustghidra -- /path/to/rustghidra-mcp
 ```
+
+To let agents also run scripts, put `--scripts` at the end of that command. A script can do anything
+on your computer that you can, so this is off unless you ask for it.
 
 Other agents take the same program as a stdio MCP server. Then ask for something like "open
 `/path/to/program` and find out how it checks its licence". The agent opens and analyzes programs
@@ -48,12 +50,14 @@ itself. The window does not have to be open.
 | `references`, `call_graph` | Follow what uses what |
 | `edit`, `define_types`, `list_types`, `undo` | Rename, retype, comment, add structures and patch code, in batches |
 | `save_patched_file` | Write a copy of the program with the patches in it |
+| `run_script`, with `--scripts` | Write and run Ghidra scripts, for what the other tools cannot do |
 | `export_program` | Write all decompiled C to a folder, to read with ordinary file tools |
 
 Agents keep their work in their own projects, in `%LOCALAPPDATA%\rustGhidra\projects` on Windows and
 `~/.local/share/rustGhidra/projects` on Linux. Open one in the app to see what an agent found, or
 give an agent the path of your own project. Only one of them can have a project open at a time. The
-server never changes the original program file, runs the program or opens a network port.
+server never changes the original program file, runs the program or opens a network port. Only a
+script could do that.
 
 ## Shortcuts
 
@@ -77,6 +81,13 @@ Press P on an instruction and write what should be there instead. Several instru
 with a semicolon between them, and room that is left over is filled with NOPs. Patched bytes are red
 in the listing. The Patches tab lists them, takes single ones back and saves a patched copy of the
 program. The original file is never changed. A copy no longer has a valid digital signature.
+
+## Scripts
+
+The Scripts tab lists the scripts that come with Ghidra and those in the `ghidra_scripts` folder in
+your home folder. Select one and press Run. What it prints is in the Output tab. The changes of a
+script are one step for undo, and if it fails or you stop it, the program stays as it was. Scripts
+written for Ghidra work as they are, except those in Python and those that open windows of their own.
 
 ## Build it yourself
 

@@ -1,6 +1,6 @@
 use std::cmp::Ordering;
 
-use engine::{DataType, DefinedString, Function, Patch, Rows, Symbol, Xref};
+use engine::{DataType, DefinedString, Function, Patch, Rows, Script, Symbol, Xref};
 use gpui::{
     Action, AnyElement, App, AppContext, Context, Entity, FocusHandle, InteractiveElement,
     IntoElement, ParentElement, Render, SharedString, Styled, Task, Window, div, px,
@@ -16,7 +16,10 @@ use serde_json::json;
 
 use super::{dock_panel, empty, listing::mono};
 use crate::{
-    actions::{DeleteType, EditType, NewType, RevertPatch, SavePatchedFile},
+    actions::{
+        DeleteType, EditScript, EditType, NewScript, NewType, RevertPatch, RunScript,
+        SavePatchedFile,
+    },
     session::{Session, SessionEvent},
 };
 
@@ -28,6 +31,7 @@ pub enum TableKind {
     Strings,
     References,
     Patches,
+    Scripts,
 }
 
 impl TableKind {
@@ -39,6 +43,7 @@ impl TableKind {
             Self::Strings => "Strings",
             Self::References => "References",
             Self::Patches => "Patches",
+            Self::Scripts => "Scripts",
         }
     }
 
@@ -84,6 +89,12 @@ impl TableKind {
                 ("Function", 220.),
                 ("Careful", 420.),
             ],
+            Self::Scripts => &[
+                ("Name", 290.),
+                ("From", 90.),
+                ("Category", 180.),
+                ("Description", 900.),
+            ],
         }
     }
 }
@@ -111,7 +122,7 @@ impl Cell {
 }
 
 struct Row {
-    /// Where the row leads: an address, or the path of a type.
+    /// Where the row leads: an address, or the path of a type or script.
     address: SharedString,
     cells: Vec<Cell>,
     /// Everything searchable, in lower case.
@@ -218,6 +229,18 @@ fn patch_row(p: Patch) -> Row {
             text(p.text),
             text(p.function),
             text(p.caution.unwrap_or_default()),
+        ],
+    )
+}
+
+fn script_row(s: Script) -> Row {
+    Row::new(
+        &s.path,
+        vec![
+            text(s.name),
+            text(if s.own { "You" } else { "Ghidra" }),
+            text(s.category),
+            text(s.description),
         ],
     )
 }
@@ -342,12 +365,14 @@ impl TablePanel {
         let table = cx.new(|cx| TableState::new(delegate, window, cx).col_selectable(false));
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter"));
 
-        cx.subscribe(&session, |this, _, event, cx| match event {
+        cx.subscribe(&session, move |this, _, event, cx| match event {
             SessionEvent::ProgramOpened | SessionEvent::ProgramClosed => {
                 this.subject = None;
                 this.reload(cx);
             }
-            SessionEvent::ProgramChanged => this.reload(cx),
+            // Scripts do not depend on the program, and a run should not undo the selection.
+            SessionEvent::ProgramChanged if kind != TableKind::Scripts => this.reload(cx),
+            SessionEvent::ScriptsChanged if kind == TableKind::Scripts => this.reload(cx),
             _ => {}
         })
         .detach();
@@ -360,12 +385,20 @@ impl TablePanel {
                 return;
             };
             let place = delegate.rows[row].address.clone();
-            if delegate.kind != TableKind::Types {
-                let address = place.clone();
-                this.session
-                    .update(cx, |session, cx| session.navigate(address, cx));
-            } else if matches!(event, TableEvent::DoubleClickedRow(_)) {
-                window.dispatch_action(Box::new(EditType(place.to_string())), cx);
+            let opens = matches!(event, TableEvent::DoubleClickedRow(_));
+            match delegate.kind {
+                TableKind::Types if opens => {
+                    window.dispatch_action(Box::new(EditType(place.to_string())), cx);
+                }
+                TableKind::Scripts if opens => {
+                    window.dispatch_action(Box::new(EditScript(place.to_string())), cx);
+                }
+                TableKind::Types | TableKind::Scripts => {}
+                _ => {
+                    let address = place.clone();
+                    this.session
+                        .update(cx, |session, cx| session.navigate(address, cx));
+                }
             }
             this.selected = Some(place);
             cx.notify();
@@ -415,6 +448,7 @@ impl TablePanel {
             TableKind::Functions => self.fetch("functions", json!({}), function_row, cx),
             TableKind::Symbols => self.fetch("symbols", json!({}), symbol_row, cx),
             TableKind::Types => self.fetch("types", json!({}), type_row, cx),
+            TableKind::Scripts => self.fetch("scripts", json!({}), script_row, cx),
             TableKind::Patches => self.fetch("patches", json!({}), patch_row, cx),
             TableKind::Strings => self.fetch("strings", json!({}), string_row, cx),
             TableKind::References => match self.subject.clone() {
@@ -484,6 +518,11 @@ fn buttons(kind: TableKind, open: bool, selected: Option<&SharedString>) -> Vec<
                 on_selected(|address| Box::new(RevertPatch(address))),
             ),
             ("Save patched file…", always(Box::new(SavePatchedFile))),
+        ],
+        TableKind::Scripts => vec![
+            ("Run", on_selected(|path| Box::new(RunScript(path)))),
+            ("Edit", on_selected(|path| Box::new(EditScript(path)))),
+            ("New", always(Box::new(NewScript))),
         ],
         _ => vec![],
     };

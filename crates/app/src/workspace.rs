@@ -2,7 +2,9 @@
 
 use std::{cell::Cell, path::PathBuf, rc::Rc};
 
-use engine::{AnalysisOption, ListingPage, LoadSpec, Patchable, RowKind, TypeAt, TypeSource};
+use engine::{
+    AnalysisOption, ListingPage, LoadSpec, Patchable, RowKind, Script, TypeAt, TypeSource,
+};
 use gpui::{
     App, AppContext, ClipboardItem, Context, Entity, FocusHandle, Focusable, InteractiveElement,
     IntoElement, ParentElement, PathPromptOptions, Render, SharedString,
@@ -25,8 +27,8 @@ use serde_json::{Map, Value, json};
 use crate::{
     actions::*,
     panels::{
-        DecompilerPanel, GraphPanel, HexPanel, ListingPanel, ProjectPanel, TableKind, TablePanel,
-        Target,
+        DecompilerPanel, GraphPanel, HexPanel, ListingPanel, OutputPanel, ProjectPanel, TableKind,
+        TablePanel, Target,
     },
     session::{Direction, Level, Phase, Session, SessionEvent, StartWith},
 };
@@ -39,6 +41,7 @@ pub struct Workspace {
     graph: Entity<GraphPanel>,
     decompiler: Entity<DecompilerPanel>,
     references: Entity<TablePanel>,
+    output: Entity<OutputPanel>,
     go_to: Entity<InputState>,
     /// Set once the user has said what to do with unsaved edits, so closing goes through.
     may_close: Rc<Cell<bool>>,
@@ -59,6 +62,8 @@ impl Workspace {
         let strings = table(TableKind::Strings);
         let references = table(TableKind::References);
         let patches = table(TableKind::Patches);
+        let scripts = table(TableKind::Scripts);
+        let output = cx.new(|cx| OutputPanel::new(session.clone(), window, cx));
 
         let (dock, _skin) = DockSkin::dock_area("main", Some(1), window, cx);
         dock.update(cx, |dock, cx| {
@@ -75,6 +80,7 @@ impl Workspace {
             dock.set_dock_size(DockPlacement::Left, px(330.), window, cx);
             let bottom = tab(tab(DockLayout::tabs(), &strings, cx), &references, cx);
             let bottom = tab(tab(bottom, &hex, cx), &patches, cx);
+            let bottom = tab(tab(bottom, &scripts, cx), &output, cx);
             dock.set_dock(DockPlacement::Bottom, bottom, window, cx);
             dock.set_dock_size(DockPlacement::Bottom, px(230.), window, cx);
         });
@@ -116,6 +122,7 @@ impl Workspace {
             graph,
             decompiler,
             references,
+            output,
             go_to,
             may_close,
         }
@@ -446,7 +453,15 @@ impl Workspace {
     fn new_type(&mut self, _: &NewType, window: &mut Window, cx: &mut Context<Self>) {
         if self.session.read(cx).program.is_some() {
             let start = "struct new_type {\n    int first;\n};\n";
-            type_dialog(self.session.clone(), None, start.into(), window, cx);
+            let editor = CodeEditor {
+                title: "New type".into(),
+                hint: None,
+                language: "c",
+                source: start.into(),
+                method: "type.define",
+                params: json!({}),
+            };
+            editor.open(self.session.clone(), window, cx);
         }
     }
 
@@ -458,7 +473,78 @@ impl Workspace {
             .read(cx)
             .request::<TypeSource>("type.source", params);
         self.when_known(source, window, cx, move |known, window, cx| {
-            type_dialog(session, Some((path, known.name)), known.source, window, cx);
+            let editor = CodeEditor {
+                title: format!("Edit {}", known.name).into(),
+                hint: None,
+                language: "c",
+                source: known.source,
+                method: "type.define",
+                params: json!({ "path": path }),
+            };
+            editor.open(session, window, cx);
+        });
+    }
+
+    fn new_script(&mut self, _: &NewScript, window: &mut Window, cx: &mut Context<Self>) {
+        let editor = CodeEditor {
+            title: "New script".into(),
+            hint: Some(
+                "It is saved in the ghidra_scripts folder in your home folder, under the name of \
+                 the class.",
+            ),
+            language: "java",
+            source: NEW_SCRIPT.into(),
+            method: "script.save",
+            params: json!({}),
+        };
+        editor.open(self.session.clone(), window, cx);
+    }
+
+    fn edit_script(&mut self, action: &EditScript, window: &mut Window, cx: &mut Context<Self>) {
+        let session = self.session.clone();
+        let script = session
+            .read(cx)
+            .request::<Script>("script.source", json!({ "script": action.0 }));
+        self.when_known(script, window, cx, move |script, window, cx| {
+            let editor = CodeEditor {
+                title: format!("Edit {}", script.name).into(),
+                hint: (!script.own)
+                    .then_some("This script comes with Ghidra. Saving makes your own copy of it."),
+                language: "java",
+                source: script.source,
+                method: "script.save",
+                params: json!({ "script": script.path }),
+            };
+            editor.open(session, window, cx);
+        });
+    }
+
+    fn run_script(&mut self, action: &RunScript, window: &mut Window, cx: &mut Context<Self>) {
+        let session = self.session.clone();
+        let script = session
+            .read(cx)
+            .request::<Script>("script.source", json!({ "script": action.0 }));
+        let dock = self.dock.clone();
+        let output = self.output.entity_id();
+        self.when_known(script, window, cx, move |script, window, cx| {
+            let (asks, title) = (script.asks, format!("Run {}", script.name));
+            let run = move |arguments: String, window: &mut Window, cx: &mut App| {
+                dock.update(cx, |dock, cx| {
+                    dock.select_panel(output.into(), window, cx);
+                });
+                let (script, arguments) = (script.clone(), split_arguments(&arguments));
+                session.update(cx, |s, cx| s.run_script(script, arguments, cx));
+            };
+            if !asks {
+                run(String::new(), window, cx);
+                return;
+            }
+            Question::new(title, String::new())
+                .hint(
+                    "This script asks for something. Write the answers in order, with spaces \
+                     between them and quotes around an answer that has spaces itself.",
+                )
+                .then(window, cx, run);
         });
     }
 
@@ -855,10 +941,40 @@ impl Question {
         cx: &mut App,
         request: impl Fn(String) -> (&'static str, Value) + 'static,
     ) {
+        let now = self.now.clone();
+        self.show(window, cx, move |text, sending, window, cx| {
+            if text == now {
+                window.close_dialog(cx);
+            } else {
+                let (method, params) = request(text);
+                send(&session, sending, method, params, window, cx);
+            }
+        });
+    }
+
+    /// Shows the question, and goes on with any answer.
+    fn then(
+        self,
+        window: &mut Window,
+        cx: &mut App,
+        next: impl Fn(String, &mut Window, &mut App) + 'static,
+    ) {
+        self.show(window, cx, move |text, _, window, cx| {
+            window.close_dialog(cx);
+            next(text, window, cx);
+        });
+    }
+
+    fn show(
+        self,
+        window: &mut Window,
+        cx: &mut App,
+        answer: impl Fn(String, &Entity<Sending>, &mut Window, &mut App) + 'static,
+    ) {
         let input = cx.new(|cx| InputState::new(window, cx).default_value(self.now.clone()));
         let sending = cx.new(|_| Sending::default());
         let first_time = Cell::new(true);
-        let request = Rc::new(request);
+        let answer = Rc::new(answer);
         window.open_dialog(cx, move |dialog, window, cx| {
             if first_time.replace(false) {
                 input.update(cx, |input, cx| {
@@ -867,17 +983,10 @@ impl Question {
                 });
             }
             let submit = {
-                let (session, sending, request) =
-                    (session.clone(), sending.clone(), request.clone());
-                let (input, now) = (input.clone(), self.now.clone());
+                let (input, sending, answer) = (input.clone(), sending.clone(), answer.clone());
                 move |window: &mut Window, cx: &mut App| {
                     let text = input.read(cx).value().trim().to_string();
-                    if text == now {
-                        window.close_dialog(cx);
-                    } else {
-                        let (method, params) = request(text);
-                        send(&session, &sending, method, params, window, cx);
-                    }
+                    answer(text, &sending, window, cx);
                 }
             };
             let on_enter = submit.clone();
@@ -888,22 +997,43 @@ impl Question {
                         .v_flex()
                         .gap_2()
                         .child(Input::new(&input))
-                        .children(self.hint.map(|hint| {
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(hint)
-                        }))
+                        .children(self.hint.map(|hint| small_print(hint, cx)))
                         .children(problem(&sending, cx)),
                 )
                 .on_ok(move |_, window, cx| {
                     on_enter(window, cx);
-                    // It closes when the engine has accepted the answer.
+                    // It closes when the answer has been accepted.
                     false
                 })
                 .footer(dialog_buttons("OK", &sending, cx, submit))
         });
     }
+}
+
+fn small_print(text: &'static str, cx: &App) -> impl IntoElement {
+    div()
+        .text_xs()
+        .text_color(cx.theme().muted_foreground)
+        .child(text)
+}
+
+/// Splits at spaces, except inside double quotes.
+fn split_arguments(text: &str) -> Vec<String> {
+    let mut arguments = Vec::new();
+    let mut current: Option<String> = None;
+    let mut quoted = false;
+    for c in text.chars() {
+        match c {
+            '"' => {
+                quoted = !quoted;
+                current.get_or_insert_default();
+            }
+            c if c.is_whitespace() && !quoted => arguments.extend(current.take()),
+            c => current.get_or_insert_default().push(c),
+        }
+    }
+    arguments.extend(current);
+    arguments
 }
 
 /// Sends a change to the engine. The dialog closes if it is accepted. If not, it says why and keeps
@@ -988,53 +1118,71 @@ fn dialog_buttons(
         )
 }
 
-/// Edits types as C. `known` is the path and name of the type to change, if it is not a new one.
-fn type_dialog(
-    session: Entity<Session>,
-    known: Option<(String, String)>,
-    source: String,
-    window: &mut Window,
-    cx: &mut App,
-) {
-    let editor = cx.new(|cx| {
-        EditorState::new(window, cx)
-            .language("c")
-            .default_value(source)
-    });
-    let sending = cx.new(|_| Sending::default());
-    let first_time = Cell::new(true);
-    window.open_dialog(cx, move |dialog, window, cx| {
-        if first_time.replace(false) {
-            editor.update(cx, |editor, cx| editor.focus(window, cx));
+const NEW_SCRIPT: &str = "\
+// What the script does, for the list of scripts.
+//@category Mine
+
+import ghidra.app.script.GhidraScript;
+import ghidra.program.model.listing.Function;
+
+public class MyScript extends GhidraScript {
+    @Override
+    public void run() throws Exception {
+        for (Function function : currentProgram.getFunctionManager().getFunctions(true)) {
+            monitor.checkCancelled();
+            println(function.getEntryPoint() + \" \" + function.getName());
         }
-        let title = match &known {
-            Some((_, name)) => format!("Edit {name}"),
-            None => "New type".into(),
-        };
-        let save = {
-            let (session, editor, sending) = (session.clone(), editor.clone(), sending.clone());
-            let path = known.as_ref().map(|(path, _)| path.clone());
-            move |window: &mut Window, cx: &mut App| {
-                let mut params = json!({ "source": editor.read(cx).value().to_string() });
-                if let Some(path) = &path {
-                    params["path"] = json!(path);
-                }
-                send(&session, &sending, "type.define", params, window, cx);
+    }
+}
+";
+
+/// A dialog to write code in. Saving sends it to the engine as `source`, next to `params`.
+struct CodeEditor {
+    title: SharedString,
+    hint: Option<&'static str>,
+    language: &'static str,
+    source: String,
+    method: &'static str,
+    params: Value,
+}
+
+impl CodeEditor {
+    fn open(self, session: Entity<Session>, window: &mut Window, cx: &mut App) {
+        let editor = cx.new(|cx| {
+            EditorState::new(window, cx)
+                .language(self.language)
+                .default_value(self.source)
+        });
+        let sending = cx.new(|_| Sending::default());
+        let first_time = Cell::new(true);
+        window.open_dialog(cx, move |dialog, window, cx| {
+            if first_time.replace(false) {
+                editor.update(cx, |editor, cx| editor.focus(window, cx));
             }
-        };
-        dialog
-            .title(title)
-            .w(px(760.))
-            .overlay_closable(false)
-            .child(
-                div()
-                    .v_flex()
-                    .gap_2()
-                    .child(Editor::new(&editor).h(px(400.)))
-                    .children(problem(&sending, cx)),
-            )
-            .footer(dialog_buttons("Save", &sending, cx, save))
-    });
+            let save = {
+                let (session, editor, sending) = (session.clone(), editor.clone(), sending.clone());
+                let (method, params) = (self.method, self.params.clone());
+                move |window: &mut Window, cx: &mut App| {
+                    let mut params = params.clone();
+                    params["source"] = json!(editor.read(cx).value().to_string());
+                    send(&session, &sending, method, params, window, cx);
+                }
+            };
+            dialog
+                .title(self.title.clone())
+                .w(px(860.))
+                .overlay_closable(false)
+                .child(
+                    div()
+                        .v_flex()
+                        .gap_2()
+                        .child(Editor::new(&editor).h(px(460.)))
+                        .children(self.hint.map(|hint| small_print(hint, cx)))
+                        .children(problem(&sending, cx)),
+                )
+                .footer(dialog_buttons("Save", &sending, cx, save))
+        });
+    }
 }
 
 /// Lists every way to load a file when the engine does not recognize its format.
@@ -1171,6 +1319,9 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::new_type))
             .on_action(cx.listener(Self::edit_type))
             .on_action(cx.listener(Self::save_patched_file))
+            .on_action(cx.listener(Self::new_script))
+            .on_action(cx.listener(Self::edit_script))
+            .on_action(cx.listener(Self::run_script))
             .on_action(cx.listener(|this, _: &PatchCode, window, cx| this.patch(false, window, cx)))
             .on_action(cx.listener(|this, _: &PatchBytes, window, cx| this.patch(true, window, cx)))
             .on_action(cx.listener(|this, action: &RevertPatch, _, cx| {
@@ -1222,5 +1373,21 @@ impl Render for Workspace {
             .child(self.render_toolbar(cx))
             .child(div().flex_1().min_h_0().child(self.dock.clone()))
             .child(self.render_status_bar(cx))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quotes_keep_an_argument_together() {
+        assert_eq!(split_arguments("  one two "), ["one", "two"]);
+        assert_eq!(
+            split_arguments(r#"0x10 "two words" """#),
+            ["0x10", "two words", ""]
+        );
+        assert_eq!(split_arguments(r#"C:\a\"b c".txt"#), [r"C:\a\b c.txt"]);
+        assert!(split_arguments("  ").is_empty());
     }
 }

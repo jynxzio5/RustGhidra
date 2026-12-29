@@ -60,7 +60,7 @@ impl DecompilerPanel {
             SessionEvent::ProgramOpened | SessionEvent::ProgramClosed => {
                 this.show_message(None, cx);
             }
-            SessionEvent::ProjectChanged | SessionEvent::Notice(..) => {}
+            _ => {}
         })
         .detach();
         Self {

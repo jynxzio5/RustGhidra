@@ -75,7 +75,7 @@ impl GraphPanel {
                 SessionEvent::ProgramOpened | SessionEvent::ProgramClosed => {
                     this.show_message(None);
                 }
-                SessionEvent::ProjectChanged | SessionEvent::Notice(..) => return,
+                _ => return,
             }
             cx.notify();
         })

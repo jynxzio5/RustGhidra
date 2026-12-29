@@ -100,6 +100,9 @@ jobs:
           cat app.log
           kill -0 "$app" || { echo "::error::The app did not stay open"; exit 1; }
           kill "$app"
+          sudo apt-get install -y --no-install-recommends desktop-file-utils
+          XDG_DATA_HOME="$RUNNER_TEMP/a menu" "dist/$PACKAGE/add-to-menu.sh"
+          desktop-file-validate "$RUNNER_TEMP/a menu/applications/rustghidra.desktop"
 
       - uses: actions/upload-artifact@v7
         if: runner.os == 'Linux' && !cancelled()

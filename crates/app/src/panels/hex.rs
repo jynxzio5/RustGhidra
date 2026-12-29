@@ -82,7 +82,7 @@ impl HexPanel {
                 this.follow_cursor(cx);
                 cx.notify();
             }
-            SessionEvent::ProjectChanged | SessionEvent::Notice(..) => {}
+            _ => {}
         })
         .detach();
         Self {

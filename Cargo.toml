@@ -13,7 +13,7 @@ publish = false
 engine = { path = "crates/engine" }
 anyhow = "1"
 gpui = "0.3.0"
-gpui-component = { version = "1.2.0", features = ["tree-sitter-c"] }
+gpui-component = { version = "1.2.0", features = ["tree-sitter-c", "tree-sitter-java"] }
 gpui-kit-assets = "1.2.0"
 # Without these two, a Linux build has no way to open a window.
 gpui_platform = { version = "0.3.0", features = ["wayland", "x11"] }

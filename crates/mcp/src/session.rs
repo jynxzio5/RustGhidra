@@ -5,11 +5,14 @@ use std::{
     fs::File,
     io,
     path::{Path, PathBuf, absolute},
+    pin::pin,
     sync::{Arc, Mutex, PoisonError},
     time::Duration,
 };
 
-use engine::{Engine, Error, Event, Imported, Install, ProgramInfo, Progress, ProjectInfo};
+use engine::{
+    Engine, Error, Event, Imported, Install, ProgramInfo, Progress, ProjectInfo, ScriptResult,
+};
 use futures::StreamExt;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -92,7 +95,12 @@ impl Session {
         params: Value,
     ) -> Outcome<T> {
         let engine = self.engine().await?;
-        match engine.request(method, params).await {
+        let answer = engine.request(method, params).await;
+        self.explain(answer)
+    }
+
+    fn explain<T>(&mut self, answer: engine::Result<T>) -> Outcome<T> {
+        match answer {
             Ok(answer) => Ok(answer),
             Err(Error::Stopped) => {
                 *self = Self::default();
@@ -115,12 +123,40 @@ impl Session {
         method: &str,
         params: Value,
     ) -> Outcome<T> {
-        if let Analysis::Running(progress) = self.analysis() {
-            return Err(format!(
-                "Analysis is still running ({progress}). Call wait_for_analysis, then try again."
-            ));
-        }
+        self.ready()?;
         self.request(method, params).await
+    }
+
+    fn ready(&self) -> Outcome<()> {
+        match self.analysis() {
+            Analysis::Running(progress) => Err(format!(
+                "Analysis is still running ({progress}). Call wait_for_analysis, then try again."
+            )),
+            Analysis::Idle => Ok(()),
+        }
+    }
+
+    /// Runs a script and stops it after `limit`. If it does not react to that, the engine has to
+    /// go with it.
+    pub async fn run_script(&mut self, params: Value, limit: Duration) -> Outcome<ScriptResult> {
+        self.ready()?;
+        let engine = self.engine().await?;
+        let mut answer = pin!(engine.request::<ScriptResult>("agent.script", params));
+        if let Ok(answer) = timeout(limit, &mut answer).await {
+            return self.explain(answer);
+        }
+        let _ = engine.cancel_job().await;
+        if let Ok(answer) = timeout(Duration::from_secs(5), &mut answer).await {
+            return self.explain(answer);
+        }
+        self.shut_down().await;
+        *self = Self::default();
+        Err(
+            "The script did not stop when its time was up, so the engine was ended. Nothing the \
+             script did was kept. Call open_program to go on. Long loops have to call \
+             monitor.checkCancelled()."
+                .into(),
+        )
     }
 
     pub fn analysis(&self) -> Analysis {

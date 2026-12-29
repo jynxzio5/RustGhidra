@@ -1,8 +1,8 @@
 //! Turns the engine's answers into compact text. Agents pay for every character they read.
 
-use std::fmt::Write;
+use std::{fmt::Write, time::Duration};
 
-use engine::{PatchedFile, ProgramInfo};
+use engine::{PatchedFile, ProgramInfo, ScriptResult};
 use serde::Deserialize;
 
 /// About as much as common agents accept from one call.
@@ -584,6 +584,28 @@ pub fn types(types: &Types) -> String {
         }
     }
     page.finish("Use a narrower filter.")
+}
+
+pub fn script(result: &ScriptResult, limit: Duration) -> String {
+    let head = match &result.problem {
+        Some(problem) if problem.ends_with("was stopped") => format!(
+            "{problem} after {} seconds. Nothing it did was kept. Give more seconds if it needs them.",
+            limit.as_secs()
+        ),
+        Some(problem) => format!("{problem}\nNothing it did was kept."),
+        None => format!("{} has finished.", result.name),
+    };
+    let mut page = Page::new(head);
+    if !result.output.is_empty() {
+        page.line("It printed:");
+        for line in result.output.lines() {
+            page.line(cut(line, MAX_LINE));
+        }
+    }
+    if result.truncated {
+        page.line("The rest was too much to keep.");
+    }
+    page.finish("Print less.")
 }
 
 pub fn patched(saved: &PatchedFile) -> String {

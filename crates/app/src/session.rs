@@ -4,7 +4,7 @@ use std::{path::PathBuf, rc::Rc};
 
 use engine::{
     AnalysisResult, EditState, Engine, EngineInfo, Error, Event, Imported, Install, Location,
-    Patched, PatchedFile, ProgramInfo, Progress, ProjectInfo,
+    Patched, PatchedFile, ProgramInfo, Progress, ProjectInfo, Script, ScriptResult,
 };
 use futures::StreamExt;
 use gpui::{App, AppContext, Context, Entity, EventEmitter, SharedString, TaskExt};
@@ -30,6 +30,10 @@ pub enum SessionEvent {
     /// The program's contents changed; anything on screen may be out of date.
     ProgramChanged,
     Navigated,
+    /// `Session::output` changed.
+    ScriptOutput,
+    /// A script was saved.
+    ScriptsChanged,
     Notice(Level, SharedString),
 }
 
@@ -53,6 +57,8 @@ pub struct Session {
     pub project: Option<ProjectInfo>,
     pub program: Option<Rc<ProgramInfo>>,
     pub edit: EditState,
+    /// What the last script printed.
+    pub output: String,
     pub job: Option<Job>,
     history: History,
 }
@@ -71,6 +77,7 @@ impl Session {
                 project: None,
                 program: None,
                 edit: EditState::default(),
+                output: String::new(),
                 job: None,
                 history: History::default(),
             };
@@ -120,6 +127,11 @@ impl Session {
                 self.edit = edit;
                 cx.emit(SessionEvent::ProgramChanged);
             }
+            Event::ScriptOutput { text } => {
+                self.output.push_str(&text);
+                cx.emit(SessionEvent::ScriptOutput);
+            }
+            Event::ScriptsChanged {} => cx.emit(SessionEvent::ScriptsChanged),
             Event::Stopped { code } => {
                 let code = code.map_or("unknown".into(), |code| code.to_string());
                 let log = std::env::temp_dir().join("rustghidra-engine.log");
@@ -434,6 +446,39 @@ impl Session {
                     );
                     this.notice(Level::Error, text, cx);
                 }
+            },
+        );
+    }
+
+    /// Runs a script on the open program, with the cursor where it is now.
+    pub fn run_script(&mut self, script: Script, arguments: Vec<String>, cx: &mut Context_) {
+        if self.is_idle() {
+            self.output = format!("{}\n", script.name);
+            cx.emit(SessionEvent::ScriptOutput);
+        }
+        let params = json!({
+            "script": script.path,
+            "arguments": arguments,
+            "address": self.cursor(),
+        });
+        self.run_job(
+            format!("Running {}", script.name),
+            "script.run",
+            params,
+            cx,
+            |this, ended: ScriptResult, cx| {
+                let (level, end) = match ended.problem {
+                    Some(problem) => (Level::Error, problem),
+                    None => (Level::Info, format!("{} has finished", ended.name)),
+                };
+                // The answer can overtake the last thing the script printed.
+                this.output = format!("{}\n{}", ended.name, ended.output);
+                if ended.truncated {
+                    this.output.push_str("\n… The rest was left out.\n");
+                }
+                this.output.push_str(&end);
+                cx.emit(SessionEvent::ScriptOutput);
+                this.notice(level, end, cx);
             },
         );
     }
