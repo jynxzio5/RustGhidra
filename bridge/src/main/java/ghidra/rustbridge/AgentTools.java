@@ -28,7 +28,6 @@ import ghidra.app.cmd.comments.SetCommentCmd;
 import ghidra.app.cmd.disassemble.DisassembleCommand;
 import ghidra.app.cmd.function.*;
 import ghidra.app.decompiler.*;
-import ghidra.app.util.NamespaceUtils;
 import ghidra.framework.cmd.Command;
 import ghidra.program.model.address.*;
 import ghidra.program.model.data.*;
@@ -128,14 +127,9 @@ class AgentTools {
 	/** Accepts a name, a qualified name, a generated name such as FUN_00401000, or an address. */
 	private static Address resolve(Program program, String text) throws BridgeException {
 		String name = text.trim();
-		List<Symbol> symbols = new ArrayList<>();
-		program.getSymbolTable().getSymbols(name).forEach(symbols::add);
-		if (symbols.isEmpty() && name.contains(Namespace.DELIMITER)) {
-			symbols.addAll(NamespaceUtils.getSymbols(name, program, true));
-		}
 		Set<Address> inMemory = new LinkedHashSet<>();
 		Address external = null;
-		for (Symbol symbol : symbols) {
+		for (Symbol symbol : symbolsNamed(program, name)) {
 			if (symbol.getAddress().isMemoryAddress()) {
 				inMemory.add(symbol.getAddress());
 			}
@@ -920,6 +914,7 @@ class AgentTools {
 		// Every name means what it meant when the request was made, whatever is renamed first.
 		Map<String, Address> places = resolveAll(program, p);
 		Map<Address, HighFunction> decompiled = new HashMap<>();
+		Map<HighSymbol, String> renamed = new HashMap<>();
 		DecompInterface decompiler = new DecompInterface();
 		int transaction = program.startTransaction("Agent Edits");
 		try {
@@ -948,10 +943,11 @@ class AgentTools {
 				String name = has(item, "name") ? string(item, "name").trim() : null;
 				DataType type = has(item, "type") ? TypeTools.parse(program, string(item, "type")) : null;
 				String variable = string(item, "variable");
-				updateVariable(variable(high, variable), name, type);
+				String also = updateVariable(variable(high, variable), name, type, renamed);
 				return function.getName(true) + ": " + variable +
 					(name == null ? "" : " is now " + name) +
-					(type == null ? "" : " with type " + type.getDisplayName());
+					(type == null ? "" : " with type " + type.getDisplayName()) +
+					(also == null ? "" : ". " + also);
 			});
 			each(p, "signatures", results, item -> {
 				Address address = place(program, places, string(item, "function"));

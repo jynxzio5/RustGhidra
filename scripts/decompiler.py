@@ -30,7 +30,9 @@ PROGRAM = "Ghidra/Features/Decompiler/os/" + (
 )
 
 # In this order. Together with our own files, they make up the difference to the original.
-PATCHES = ["large-functions", "same-result", "vector-lanes", "jump-tables-only"]
+PATCHES = [
+    "large-functions", "same-result", "vector-lanes", "jump-tables-only", "unused-parameters",
+]  # fmt: skip
 
 ZLIB = ["adler32", "deflate", "inffast", "inflate", "inftrees", "trees", "zutil"]
 TEST_PROGRAM = [

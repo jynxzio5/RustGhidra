@@ -1,7 +1,7 @@
 //! Runs against a real engine. Set `RUSTGHIDRA_ENGINE` to its folder and `RUSTGHIDRA_SAMPLE` to a
 //! small executable, then run `cargo test -p engine -- --ignored`.
 
-use std::{env, fs, path::PathBuf};
+use std::{collections::BTreeSet, env, fs, path::PathBuf};
 
 use engine::*;
 use futures::{StreamExt, executor::block_on};
@@ -69,6 +69,13 @@ fn every_answer_decodes() {
         let at = json!({ "address": function.address });
 
         let listing: ListingInfo = engine.request("listing.open", json!({})).await.unwrap();
+        // Every name can be typed the way the list shows it.
+        for function in &functions.rows {
+            let name = json!({ "text": function.name });
+            let found: Location = engine.request("goto", name).await.unwrap();
+            let mut same = functions.rows.iter().filter(|f| f.name == function.name);
+            assert!(same.any(|f| f.address == found.address), "{function:?}");
+        }
         let place: Location = engine.request("listing.locate", at.clone()).await.unwrap();
         let here: ListingPage = engine.request("listing.at", at.clone()).await.unwrap();
         assert!(here.rows.iter().any(|row| row.kind == RowKind::Unit));
@@ -179,6 +186,32 @@ fn every_answer_decodes() {
     });
 }
 
+/// Adds constant data with three short texts, of which the function at an address uses two.
+const SHORT_TEXTS: &str = r#"
+import ghidra.app.script.GhidraScript;
+import ghidra.app.util.importer.MessageLog;
+import ghidra.program.model.address.Address;
+import ghidra.program.model.symbol.*;
+import ghidra.rustbridge.ReferencedStringsAnalyzer;
+public class ShortTexts extends GhidraScript {
+    public void run() throws Exception {
+        byte[] texts = "key\0no\0\0G\0E\0T\0\0\0".getBytes("US-ASCII");
+        Address start = toAddr(0x7000L);
+        var block = currentProgram.getMemory().createInitializedBlock("texts", start,
+            new java.io.ByteArrayInputStream(texts), texts.length, monitor, false);
+        block.setPermissions(true, false, false);
+        ReferenceManager all = currentProgram.getReferenceManager();
+        Address user = toAddr(getScriptArgs()[0]);
+        all.addMemoryReference(user, start, RefType.DATA, SourceType.ANALYSIS, 0);
+        all.addMemoryReference(user, start.add(4), RefType.READ, SourceType.ANALYSIS, 0);
+        all.addMemoryReference(user, start.add(8), RefType.DATA, SourceType.ANALYSIS, 0);
+        new ReferencedStringsAnalyzer().added(currentProgram, currentProgram.getMemory(), monitor,
+            new MessageLog());
+    }
+}
+"#;
+
+/// Needs a sample for an x86 processor.
 #[test]
 #[ignore = "needs a built engine"]
 fn types_survive_editing() {
@@ -331,15 +364,61 @@ fn types_survive_editing() {
             "function": function.address, "variable": variable, "name": "renamed_here", "type": old,
         });
         let _: EditState = engine.request("variable.update", params).await.unwrap();
-        let code: Decompiled = engine.request("decompile", at).await.unwrap();
-        assert!(
-            code.lines
-                .iter()
-                .flat_map(|line| &line.tokens)
-                .any(|t| t.variable.as_deref() == Some("renamed_here"))
-        );
+        let shows = async |name: &str| -> bool {
+            let code: Decompiled = engine.request("decompile", at.clone()).await.unwrap();
+            let mut tokens = code.lines.iter().flat_map(|line| &line.tokens);
+            tokens.any(|t| t.variable.as_deref() == Some(name))
+        };
+        assert!(shows("renamed_here").await);
 
+        // Names in the code are taken. Those of variables that are gone from it are not.
+        let rename = async |from: &str, to: &str| -> Result<Value> {
+            let params = json!({ "function": function.address, "variable": from, "name": to });
+            engine.request("variable.update", params).await
+        };
+        let leftover = format!(
+            "import ghidra.app.script.GhidraScript;\n\
+             import ghidra.program.model.data.Undefined;\n\
+             import ghidra.program.model.listing.*;\n\
+             import ghidra.program.model.symbol.SourceType;\n\
+             public class Leftover extends GhidraScript {{\n\
+             public void run() throws Exception {{\n\
+             var function = getFunctionAt(toAddr(\"{}\"));\n\
+             var type = Undefined.getUndefinedDataType(4);\n\
+             var register = currentProgram.getRegister(\"EBX\");\n\
+             function.addLocalVariable(\n\
+             new LocalVariableImpl(\"gone\", 0x70000, type, register, currentProgram),\n\
+             SourceType.USER_DEFINED);\n}}\n}}\n",
+            function.address
+        );
+        let params = json!({ "source": leftover, "arguments": [] });
+        let ended: ScriptResult = engine.request("script.run", params).await.unwrap();
+        assert_eq!(ended.problem, None, "{}", ended.output);
+        assert!(shows("renamed_here").await && !shows("gone").await);
+        let done = rename("renamed_here", "gone").await.unwrap();
+        assert!(
+            done["message"].as_str().unwrap().contains("gone_1"),
+            "{done}"
+        );
+        assert!(shows("gone").await && !shows("renamed_here").await);
+        match rename("how", "gone").await {
+            Err(Error::Refused { message, .. }) => assert!(message.contains("already")),
+            other => panic!("{other:?}"),
+        }
+
+        // A short text is a string if something points to it.
+        let params = json!({ "source": SHORT_TEXTS, "arguments": [function.address] });
+        let ended: ScriptResult = engine.request("script.run", params).await.unwrap();
+        assert_eq!(ended.problem, None, "{}", ended.output);
         let strings: Rows<DefinedString> = engine.request("strings", json!({})).await.unwrap();
+        let found = |text: &str| {
+            strings
+                .rows
+                .iter()
+                .any(|s| s.value.as_deref() == Some(text))
+        };
+        assert!(found("key") && found("GET") && !found("no"));
+
         let data = json!({ "address": strings.rows[0].address });
         let old: TypeAt = engine.request("type.at", data.clone()).await.unwrap();
         assert!(!old.function && !old.text.is_empty());
@@ -356,6 +435,34 @@ fn types_survive_editing() {
         engine.shut_down();
     });
 }
+
+/// Prints where the first functions of a program refer to.
+const REFERENCES: &str = r#"
+import ghidra.app.script.GhidraScript;
+import ghidra.program.model.address.Address;
+import ghidra.program.model.listing.Function;
+import ghidra.program.model.symbol.*;
+public class References extends GhidraScript {
+    public void run() throws Exception {
+        ReferenceManager all = currentProgram.getReferenceManager();
+        int left = 40;
+        for (Function function : currentProgram.getFunctionManager().getFunctions(true)) {
+            if (function.isThunk()) {
+                continue;
+            }
+            if (left-- == 0) {
+                break;
+            }
+            for (Address from : all.getReferenceSourceIterator(function.getBody(), true)) {
+                for (Reference one : all.getReferencesFrom(from)) {
+                    println(from + " " + one.getOperandIndex() + " " + one.getReferenceType() +
+                        " " + one.getToAddress() + " " + one.getSource() + " " + one.isPrimary());
+                }
+            }
+        }
+    }
+}
+"#;
 
 /// Needs a sample for an x86 processor.
 #[test]
@@ -396,6 +503,13 @@ fn patches_reach_the_saved_file() {
         };
         let original = fs::read(&sample).unwrap();
         let written = |name: &str| fs::read(folder.0.join(name)).unwrap();
+        // Everything the program knows about what its code refers to.
+        let references = async || -> Vec<String> {
+            let params = json!({ "source": REFERENCES, "arguments": [] });
+            let ended: ScriptResult = engine.request("script.run", params).await.unwrap();
+            assert_eq!(ended.problem, None, "{}", ended.output);
+            ended.output.lines().map(String::from).collect()
+        };
 
         // Without patches the copy equals the file that was imported.
         assert!(save("same", false).await.unwrap().patches.is_empty());
@@ -403,6 +517,7 @@ fn patches_reach_the_saved_file() {
 
         // Case and spacing do not matter, and whole instructions are replaced.
         let before = at(&first).await;
+        let known = references().await;
         patch(&first, "assembly", "xor eax, eax; ret")
             .await
             .unwrap();
@@ -465,8 +580,37 @@ fn patches_reach_the_saved_file() {
         );
         save("back", false).await.unwrap();
         assert!(written("back") == original);
+
+        // What Ghidra found out about the code comes back too, such as names of stack variables.
+        assert_eq!(references().await, known);
+        let on_stack = |line: &&String| line.contains("Stack[");
+        let places: BTreeSet<&str> = known
+            .iter()
+            .filter(on_stack)
+            .take(20)
+            .map(|line| line.split(' ').next().unwrap())
+            .collect();
+        assert!(!places.is_empty());
+        for place in &places {
+            patch(place, "assembly", "nop").await.unwrap();
+        }
+        // This one reaches past the instruction it replaces, into the next.
+        patch(&second, "assembly", "mov rax, qword ptr [rsp + 0x20]")
+            .await
+            .unwrap();
+        let shown = at(&second).await.assembly.unwrap();
+        assert!(shown.starts_with("MOV RAX"), "{shown}");
+        let left = references().await;
+        assert!(left.iter().filter(on_stack).count() < known.iter().filter(on_stack).count());
+        for made in patches().await {
+            let revert = json!({ "address": made.address });
+            let _: Patched = engine.request("patch.revert", revert).await.unwrap();
+        }
+        assert_eq!(references().await, known);
         let _: EditState = engine.request("edit.undo", json!({})).await.unwrap();
         assert_eq!(patches().await.len(), 1);
+        let _: EditState = engine.request("edit.redo", json!({})).await.unwrap();
+        assert_eq!(references().await, known);
     });
 }
 

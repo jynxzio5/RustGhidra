@@ -5,6 +5,8 @@ import static ghidra.rustbridge.Session.*;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.RandomAccessFile;
+import java.nio.file.Files;
+import java.nio.file.StandardCopyOption;
 import java.util.*;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -13,7 +15,6 @@ import com.google.gson.*;
 
 import ghidra.app.plugin.assembler.*;
 import ghidra.app.plugin.assembler.sleigh.sem.*;
-import ghidra.app.util.exporter.OriginalFileExporter;
 import ghidra.program.database.mem.AddressSourceInfo;
 import ghidra.program.database.mem.FileBytes;
 import ghidra.program.disassemble.Disassembler;
@@ -435,32 +436,139 @@ final class PatchTools {
 				end = code.getMaxAddress();
 			}
 		}
-		if (filler != null && code.isEmpty()) {
+		if (filler != null) {
 			// Someone who writes an instruction over data or unknown bytes wants code there.
-			listing.clearCodeUnits(address, end, false);
 			code.add(address, end);
 		}
-		for (AddressRange range : code) {
-			listing.clearCodeUnits(range.getMinAddress(), range.getMaxAddress(), false);
+		AddressSet touched = new AddressSet(code);
+		touched.add(address, end);
+
+		AddressSet cleared = new AddressSet(code);
+		List<Replaced> old = Replaced.in(program, touched);
+		Set<Replaced> original = new HashSet<>(old);
+		for (Replaced piece : old) {
+			if (isPatched(program, piece.range()) && !piece.outlivesItsBytes()) {
+				original.remove(piece);
+			}
 		}
+		byte[] present = new byte[bytes.length];
+		memory.getBytes(address, present);
+		boolean changes = !Arrays.equals(bytes, present);
 		remember(program, address, bytes);
-		memory.setBytes(address, bytes);
-		if (!code.isEmpty()) {
-			Disassembler disassembler = Disassembler.getDisassembler(program, TaskMonitor.DUMMY,
-				DisassemblerMessageListener.IGNORE);
-			for (AddressRange range : code) {
-				Address at = range.getMinAddress();
-				// Each run picks up where the last one stopped, for example after a return.
-				while (at != null && at.compareTo(range.getMaxAddress()) <= 0) {
-					if (listing.getInstructionContaining(at) == null) {
-						disassembler.disassemble(at, new AddressSet(at, range.getMaxAddress()));
-					}
-					Instruction made = listing.getInstructionContaining(at);
-					at = made == null ? at.next() : made.getMaxAddress().next();
+		List<Replaced> back =
+			returning(program, touched.getMinAddress(), touched.getMaxAddress());
+		for (Replaced piece : back) {
+			if (!piece.isDataThere(program)) {
+				for (CodeUnit unit : unitsIn(listing, piece.range())) {
+					cleared.add(unit.getMinAddress(), unit.getMaxAddress());
 				}
 			}
 		}
+		for (AddressRange range : cleared) {
+			listing.clearCodeUnits(range.getMinAddress(), range.getMaxAddress(), false);
+		}
+		memory.setBytes(address, bytes);
+		Replaced.Reader reader = (from, to) -> read(program, from, to);
+		AddressSet left = new AddressSet(cleared);
+		for (Replaced piece : back) {
+			piece.restore(program, reader);
+			piece.forget(program);
+			left.delete(piece.range());
+		}
+		for (AddressRange range : left) {
+			read(program, range.getMinAddress(), range.getMaxAddress());
+		}
+		for (Replaced piece : old) {
+			if (back.stream().anyMatch(other -> other.range().intersects(piece.range()))) {
+				continue;
+			}
+			if (piece.isReadTheSame(program)) {
+				piece.restore(program, reader);
+				continue;
+			}
+			boolean affected = changes && cleared.intersects(piece.range());
+			if (!affected && !isPatched(program, piece.range())) {
+				// For example the same bytes, which are now read as code. That is not a patch.
+				continue;
+			}
+			if (original.contains(piece)) {
+				piece.keep(program);
+			}
+			piece.handOver(program);
+		}
+		// A new instruction can reach into bytes that nothing was known about.
+		for (AddressRange range : cleared) {
+			Address last = range.getMaxAddress();
+			Instruction made = listing.getInstructionContaining(last);
+			if (made != null && made.getMaxAddress().compareTo(last) > 0) {
+				Replaced.unknown(last.next(), made.getMaxAddress()).keep(program);
+			}
+		}
 		return instructions;
+	}
+
+	/**
+	 * What comes back with the bytes that are written now: everything around there that has all of
+	 * its original bytes again, unless an instruction that is still patched reaches into it.
+	 */
+	private static List<Replaced> returning(Program program, Address from, Address to) {
+		List<Replaced> found = Replaced.kept(program, from, to);
+		for (boolean forward : new boolean[] { false, true }) {
+			Replaced last = found.isEmpty() ? null : forward ? found.getLast() : found.getFirst();
+			while (last != null && !isPatched(program, last.range())) {
+				Address next = forward ? last.range().getMaxAddress().next()
+						: last.range().getMinAddress().previous();
+				List<Replaced> more =
+					next == null ? List.of() : Replaced.kept(program, next, next);
+				last = more.isEmpty() ? null : more.getFirst();
+				if (last != null) {
+					found.add(forward ? found.size() : 0, last);
+				}
+			}
+		}
+		List<Replaced> back = new ArrayList<>();
+		for (Replaced piece : found) {
+			List<CodeUnit> units = unitsIn(program.getListing(), piece.range());
+			if (isPatched(program, piece.range()) || units.stream()
+					.anyMatch(unit -> isPatched(program, unit.getMinAddress(),
+						unit.getMaxAddress()))) {
+				continue;
+			}
+			if (!piece.isDataThere(program) &&
+				units.stream().anyMatch(unit -> unit instanceof Data data && data.isDefined())) {
+				// The user has made something else of it since.
+				piece.forget(program);
+				continue;
+			}
+			back.add(piece);
+		}
+		return back;
+	}
+
+	private static List<CodeUnit> unitsIn(Listing listing, AddressRange range) {
+		List<CodeUnit> units = new ArrayList<>();
+		CodeUnit unit = listing.getCodeUnitContaining(range.getMinAddress());
+		while (unit != null && unit.getMinAddress().compareTo(range.getMaxAddress()) <= 0) {
+			units.add(unit);
+			unit = listing.getCodeUnitAfter(unit.getMaxAddress());
+		}
+		return units;
+	}
+
+	/** Reads code again after its bytes have changed. */
+	private static void read(Program program, Address from, Address to) {
+		Listing listing = program.getListing();
+		Disassembler disassembler = Disassembler.getDisassembler(program, TaskMonitor.DUMMY,
+			DisassemblerMessageListener.IGNORE);
+		Address at = from;
+		// Each run picks up where the last one stopped, for example after a return.
+		while (at != null && at.compareTo(to) <= 0) {
+			if (listing.getInstructionContaining(at) == null) {
+				disassembler.disassemble(at, new AddressSet(at, to));
+			}
+			Instruction made = listing.getInstructionContaining(at);
+			at = made == null ? at.next() : made.getMaxAddress().next();
+		}
 	}
 
 	//==============================================================================================
@@ -485,6 +593,10 @@ final class PatchTools {
 				originals.add(at, original);
 			}
 		}
+	}
+
+	private static boolean isPatched(Program program, AddressRange range) {
+		return isPatched(program, range.getMinAddress(), range.getMaxAddress());
 	}
 
 	static boolean isPatched(Program program, Address start, Address end) {
@@ -570,13 +682,19 @@ final class PatchTools {
 	private JsonElement save(JsonObject p, TaskMonitor monitor) throws Exception {
 		Program program = session.requireProgram();
 		File file = Session.newFile(program, p);
-		OriginalFileExporter exporter = new OriginalFileExporter();
-		if (!exporter.canExportDomainObject(program)) {
+		List<FileBytes> files = program.getMemory().getAllFileBytes();
+		if (files.isEmpty()) {
 			throw new BridgeException("rejected",
 				"The project does not have the original file of this program");
 		}
-		if (!exporter.export(file, program, null, monitor)) {
-			throw new BridgeException("failed", "Not written: " + exporter.getMessageLog());
+		// If this fails halfway, a file that is there already must not suffer.
+		File unfinished = File.createTempFile("patched", null, file.getAbsoluteFile().getParentFile());
+		try {
+			writeFile(program, files.get(0), unfinished, monitor);
+			Files.move(unfinished.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING);
+		}
+		finally {
+			Files.deleteIfExists(unfinished.toPath());
 		}
 		if (Session.imported(program).canExecute()) {
 			file.setExecutable(true);
@@ -585,6 +703,40 @@ final class PatchTools {
 		o.addProperty("file", file.toString());
 		o.addProperty("missing", missing(program, file));
 		return o;
+	}
+
+	/**
+	 * Writes the imported file with the bytes that are in memory now. Ghidra has an exporter for this,
+	 * but it copies one byte at a time, which takes long for a large file.
+	 */
+	private static void writeFile(Program program, FileBytes source, File file, TaskMonitor monitor)
+			throws Exception {
+		try (RandomAccessFile out = new RandomAccessFile(file, "rw")) {
+			byte[] buffer = new byte[1 << 20];
+			for (long at = 0; at < source.getSize(); at += buffer.length) {
+				monitor.checkCancelled();
+				int count = (int) Math.min(buffer.length, source.getSize() - at);
+				source.getModifiedBytes(at, buffer, 0, count);
+				out.write(buffer, 0, count);
+			}
+			// Loading the program changed these, not the user.
+			Iterator<Relocation> relocations = program.getRelocationTable().getRelocations();
+			while (relocations.hasNext()) {
+				Relocation relocation = relocations.next();
+				byte[] original = relocation.getBytes();
+				AddressSourceInfo place =
+					program.getMemory().getAddressSourceInfo(relocation.getAddress());
+				if (original == null || place == null || place.getFileOffset() < 0 ||
+					relocation.getStatus() != Relocation.Status.APPLIED &&
+						relocation.getStatus() != Relocation.Status.APPLIED_OTHER) {
+					continue;
+				}
+				Address last = place.getMemoryBlockSourceInfo().getMaxAddress();
+				out.seek(place.getFileOffset());
+				out.write(original, 0, (int) Math.min(original.length,
+					last.subtract(relocation.getAddress()) + 1));
+			}
+		}
 	}
 
 	/** Counts the changed bytes that did not get into a written copy. */

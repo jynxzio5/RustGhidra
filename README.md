@@ -35,6 +35,7 @@ menu. Every push to `main` publishes a new version for Windows and Linux.
 - Decompiler with clickable functions and variables, which also finishes very large functions
 - Structures, enums and other types, edited as C
 - Functions, symbols, strings, references and bytes, all with filters
+- Finds the short strings Ghidra leaves out, such as `"key"` or `"GET"`, and shows them in the C code
 - Rename, retype, comment, undo and redo, saved in a project
 - Patch instructions or bytes, and save a changed copy of the program
 - Save the files that are inside a program, such as archives and other programs, to your disk

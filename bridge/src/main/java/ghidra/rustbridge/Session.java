@@ -28,6 +28,7 @@ import ghidra.app.cmd.label.RenameLabelCmd;
 import ghidra.app.decompiler.*;
 import ghidra.app.decompiler.component.DecompilerUtils;
 import ghidra.app.plugin.core.analysis.AutoAnalysisManager;
+import ghidra.app.util.NamespaceUtils;
 import ghidra.app.util.importer.ProgramLoader;
 import ghidra.app.util.opinion.*;
 import ghidra.framework.Application;
@@ -423,7 +424,13 @@ class Session {
 		o.addProperty("compiler", current.getCompilerSpec().getCompilerSpecID().getIdAsString());
 		o.addProperty("image_base", current.getImageBase().toString());
 		o.addProperty("analyzed", GhidraProgramUtilities.isAnalyzed(current));
-		o.addProperty("functions", current.getFunctionManager().getFunctionCount());
+		int functions = current.getFunctionManager().getFunctionCount();
+		FunctionIterator imported = current.getFunctionManager().getExternalFunctions();
+		while (imported.hasNext()) {
+			imported.next();
+			functions--;
+		}
+		o.addProperty("functions", functions);
 		o.addProperty("symbols", current.getSymbolTable().getNumSymbols());
 		o.addProperty("entry", entryPoint(current));
 		JsonArray blocks = new JsonArray();
@@ -731,18 +738,59 @@ class Session {
 	private JsonElement resolve(JsonObject p) throws BridgeException {
 		Program current = requireProgram();
 		String text = string(p, "text").trim();
-		SymbolIterator symbols = current.getSymbolTable().getSymbols(text);
-		while (symbols.hasNext()) {
-			Address address = symbols.next().getAddress();
-			if (address.isMemoryAddress()) {
-				return locateAddress(address);
+		Address external = null;
+		for (Symbol symbol : symbolsNamed(current, text)) {
+			if (symbol.getAddress().isMemoryAddress()) {
+				return locateAddress(symbol.getAddress());
+			}
+			if (symbol.isExternal() && external == null) {
+				external = symbol.getAddress();
 			}
 		}
-		Address address = current.getAddressFactory().getAddress(text);
+		Address address = external != null ? placeOf(current, external)
+				: current.getAddressFactory().getAddress(text);
+		if (address == null) {
+			address = SymbolUtilities.parseDynamicName(current.getAddressFactory(), text);
+		}
 		if (address == null || !current.getMemory().contains(address)) {
 			throw new BridgeException("not_found", "No symbol or address matches \"" + text + "\"");
 		}
 		return locateAddress(address);
+	}
+
+	/** Finds names with and without the namespace they are in. */
+	static List<Symbol> symbolsNamed(Program program, String name) {
+		List<Symbol> symbols = new ArrayList<>();
+		program.getSymbolTable().getSymbols(name).forEach(symbols::add);
+		if (symbols.isEmpty() && name.contains(Namespace.DELIMITER)) {
+			symbols.addAll(NamespaceUtils.getSymbols(name, program, true));
+		}
+		if (symbols.isEmpty() && name.startsWith("thunk_")) {
+			// Such names are made up for functions that only jump to the one in the name.
+			Address target = SymbolUtilities.parseDynamicName(program.getAddressFactory(), name);
+			Function function =
+				target == null ? null : program.getFunctionManager().getFunctionAt(target);
+			Address[] thunks = function == null ? null : function.getFunctionThunkAddresses(true);
+			for (Address thunk : thunks == null ? new Address[0] : thunks) {
+				symbols.add(program.getSymbolTable().getPrimarySymbol(thunk));
+			}
+		}
+		return symbols;
+	}
+
+	/** Where the program itself has an import: the function that only jumps there, or its pointer. */
+	private static Address placeOf(Program program, Address external) {
+		Function function = program.getFunctionManager().getFunctionAt(external);
+		Address[] thunks = function == null ? null : function.getFunctionThunkAddresses(false);
+		if (thunks != null && thunks.length > 0) {
+			return thunks[0];
+		}
+		for (Reference reference : program.getReferenceManager().getReferencesTo(external)) {
+			if (reference.getFromAddress().isMemoryAddress()) {
+				return reference.getFromAddress();
+			}
+		}
+		return null;
 	}
 
 	//==============================================================================================
@@ -1152,8 +1200,13 @@ class Session {
 		return new RenameLabelCmd(symbol, name, SourceType.USER_DEFINED);
 	}
 
-	/** Changes the name or type of a variable, or both. Null keeps what is there. */
-	static void updateVariable(HighSymbol symbol, String name, DataType type) throws Exception {
+	/**
+	 * Changes the name or type of a variable, or both. Null keeps what is there.
+	 * @param renamed the new names of variables since the function was decompiled. Gets this one too
+	 * @return what else had to change, or null
+	 */
+	static String updateVariable(HighSymbol symbol, String name, DataType type,
+			Map<HighSymbol, String> renamed) throws Exception {
 		HighFunction high = symbol.getHighFunction();
 		if (symbol.isParameter() && !hasStoredParameters(high)) {
 			// The decompiler worked these parameters out; the database has to know them first.
@@ -1161,7 +1214,56 @@ class Session {
 				HighFunctionDBUtil.ReturnCommitOption.NO_COMMIT,
 				high.getFunction().getSignatureSource());
 		}
+		String also = name == null ? null : freeName(symbol, name, renamed);
 		HighFunctionDBUtil.updateDBVariable(symbol, name, type, SourceType.USER_DEFINED);
+		if (name != null) {
+			renamed.put(symbol, name);
+		}
+		return also;
+	}
+
+	/**
+	 * A name can belong to a variable that is no longer in the code, for example after a patch. It
+	 * gets another one then, so that nobody has to look for something that is not shown.
+	 */
+	private static String freeName(HighSymbol symbol, String name,
+			Map<HighSymbol, String> renamed) throws Exception {
+		if (name.equals(renamed.getOrDefault(symbol, symbol.getName())) || symbol.isGlobal()) {
+			return null;
+		}
+		HighFunction high = symbol.getHighFunction();
+		Function function = high.getFunction();
+		Set<String> taken = new HashSet<>();
+		Iterator<HighSymbol> shown = high.getLocalSymbolMap().getSymbols();
+		while (shown.hasNext()) {
+			HighSymbol other = shown.next();
+			taken.add(renamed.getOrDefault(other, other.getName()));
+		}
+		if (taken.contains(name)) {
+			throw new BridgeException("rejected",
+				"This function already has a variable called " + name);
+		}
+		Variable old = null;
+		for (Variable variable : function.getAllVariables()) {
+			taken.add(variable.getName());
+			if (variable.getName().equals(name)) {
+				old = variable;
+			}
+		}
+		if (old == null || old.getSource() == SourceType.DEFAULT) {
+			return null;
+		}
+		if (old instanceof Parameter) {
+			throw new BridgeException("rejected",
+				"The signature of this function already has a parameter called " + name);
+		}
+		int number = 1;
+		while (taken.contains(name + "_" + number)) {
+			number++;
+		}
+		old.setName(name + "_" + number, old.getSource());
+		return "A variable that is not in the code any more was called " + name + ". It is now " +
+			old.getName();
 	}
 
 	private static boolean hasStoredParameters(HighFunction high) {
@@ -1222,18 +1324,23 @@ class Session {
 		}
 		String name = has(p, "name") ? string(p, "name").trim() : null;
 		DataType type = has(p, "type") ? TypeTools.parse(current, string(p, "type").trim()) : null;
+		String also;
 		boolean applied = false;
 		int transaction =
 			current.startTransaction(type == null ? "Rename Variable" : "Set Variable Type");
 		try {
-			updateVariable(target, name, type);
+			also = updateVariable(target, name, type, new HashMap<>());
 			applied = true;
 		}
 		finally {
 			current.endTransaction(transaction, applied);
 		}
 		changed(current);
-		return editState(current);
+		JsonObject o = editState(current);
+		if (also != null) {
+			o.addProperty("message", also);
+		}
+		return o;
 	}
 
 	JsonElement undoOrRedo(boolean undo) throws Exception {

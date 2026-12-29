@@ -2,7 +2,7 @@
 
 use std::{ops::Range, rc::Rc};
 
-use engine::{Branch, FunctionGraph, GraphBlock, ListingRow};
+use engine::{Branch, FunctionGraph, FunctionPlace, GraphBlock, ListingRow};
 use gpui::{
     AnyElement, AppContext, Bounds, Context, Entity, FocusHandle, Hsla, InteractiveElement,
     IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, PathBuilder, Pixels,
@@ -45,6 +45,9 @@ struct Shown {
 pub struct GraphPanel {
     session: Entity<Session>,
     focus: FocusHandle,
+    /// The function under the cursor, which the tab shows even if the graph is hidden.
+    name: Option<String>,
+    locate: Option<Task<()>>,
     shown: Option<Rc<Shown>>,
     message: Option<SharedString>,
     /// The cursor moved. Looked at when drawing, so a hidden graph costs nothing.
@@ -61,8 +64,8 @@ pub struct GraphPanel {
     dragged_from: Option<Point<Pixels>>,
 }
 
-dock_panel!(GraphPanel, "graph", |this, _cx| match &this.shown {
-    Some(shown) => format!("Graph: {}", shown.graph.name),
+dock_panel!(GraphPanel, "graph", |this, _cx| match &this.name {
+    Some(name) => format!("Graph: {name}"),
     None => "Graph".to_string(),
 });
 
@@ -70,9 +73,17 @@ impl GraphPanel {
     pub fn new(session: Entity<Session>, cx: &mut Context<Self>) -> Self {
         cx.subscribe(&session, |this, _, event, cx| {
             match event {
-                SessionEvent::Navigated => this.moved = true,
-                SessionEvent::ProgramChanged => this.changed = true,
+                SessionEvent::Navigated => {
+                    this.moved = true;
+                    this.find_name(cx);
+                }
+                SessionEvent::ProgramChanged => {
+                    this.changed = true;
+                    this.find_name(cx);
+                }
                 SessionEvent::ProgramOpened | SessionEvent::ProgramClosed => {
+                    this.name = None;
+                    this.locate = None;
                     this.show_message(None);
                 }
                 _ => return,
@@ -83,6 +94,8 @@ impl GraphPanel {
         Self {
             session,
             focus: cx.focus_handle(),
+            name: None,
+            locate: None,
             shown: None,
             message: None,
             moved: false,
@@ -100,6 +113,23 @@ impl GraphPanel {
         self.shown = None;
         self.message = message;
         self.load = None;
+    }
+
+    fn find_name(&mut self, cx: &mut Context<Self>) {
+        let session = self.session.read(cx);
+        let Some(address) = session.cursor() else {
+            return;
+        };
+        let params = json!({ "address": address });
+        let function = session.request::<Option<FunctionPlace>>("function.at", params);
+        self.locate = Some(cx.spawn(async move |this, cx| {
+            let function = function.await.ok().flatten();
+            this.update(cx, |this, cx| {
+                this.name = function.map(|function| function.name);
+                cx.notify();
+            })
+            .ok();
+        }));
     }
 
     /// Shows the function under the cursor, asking for its graph only if it is needed.
