@@ -2,7 +2,7 @@
 
 use std::{cell::Cell, path::PathBuf, rc::Rc};
 
-use engine::{AnalysisOption, ListingPage, LoadSpec, RowKind};
+use engine::{AnalysisOption, EditState, ListingPage, LoadSpec, RowKind, TypeAt, TypeSource};
 use gpui::{
     App, AppContext, ClipboardItem, Context, Entity, FocusHandle, Focusable, InteractiveElement,
     IntoElement, ParentElement, PathPromptOptions, Render, SharedString,
@@ -15,7 +15,7 @@ use gpui_component::{
     dialog::DialogFooter,
     dock::{DockArea, DockLayout, DockPlacement, DockSkin, Panel, panel_handle},
     h_flex,
-    input::{Input, InputEvent, InputState},
+    input::{Editor, EditorState, Input, InputEvent, InputState},
     menu::DropdownMenu,
     notification::Notification,
     progress::Progress,
@@ -25,7 +25,8 @@ use serde_json::{Map, Value, json};
 use crate::{
     actions::*,
     panels::{
-        DecompilerPanel, HexPanel, ListingPanel, ProjectPanel, TableKind, TablePanel, Target,
+        DecompilerPanel, GraphPanel, HexPanel, ListingPanel, ProjectPanel, TableKind, TablePanel,
+        Target,
     },
     session::{Direction, Level, Phase, Session, SessionEvent, StartWith},
 };
@@ -34,6 +35,8 @@ pub struct Workspace {
     session: Entity<Session>,
     focus: FocusHandle,
     dock: Entity<DockArea>,
+    listing: Entity<ListingPanel>,
+    graph: Entity<GraphPanel>,
     decompiler: Entity<DecompilerPanel>,
     references: Entity<TablePanel>,
     go_to: Entity<InputState>,
@@ -45,22 +48,25 @@ impl Workspace {
     pub fn new(start_with: StartWith, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let session = Session::new(start_with, cx);
         let listing = cx.new(|cx| ListingPanel::new(session.clone(), cx));
+        let graph = cx.new(|cx| GraphPanel::new(session.clone(), cx));
         let decompiler = cx.new(|cx| DecompilerPanel::new(session.clone(), cx));
         let hex = cx.new(|cx| HexPanel::new(session.clone(), cx));
         let project = cx.new(|cx| ProjectPanel::new(session.clone(), cx));
         let mut table = |kind| cx.new(|cx| TablePanel::new(kind, session.clone(), window, cx));
         let functions = table(TableKind::Functions);
         let symbols = table(TableKind::Symbols);
+        let types = table(TableKind::Types);
         let strings = table(TableKind::Strings);
         let references = table(TableKind::References);
 
         let (dock, _skin) = DockSkin::dock_area("main", Some(1), window, cx);
         dock.update(cx, |dock, cx| {
             let center = DockLayout::h_split()
-                .child(tab(DockLayout::tabs(), &listing, cx), None)
+                .child(tab(tab(DockLayout::tabs(), &listing, cx), &graph, cx), None)
                 .child(tab(DockLayout::tabs(), &decompiler, cx), Some(px(560.)));
             dock.set_center(center, window, cx);
             let tables = tab(tab(DockLayout::tabs(), &functions, cx), &symbols, cx);
+            let tables = tab(tables, &types, cx);
             let left = DockLayout::v_split()
                 .child(tab(DockLayout::tabs(), &project, cx), Some(px(240.)))
                 .child(tables, None);
@@ -105,6 +111,8 @@ impl Workspace {
             session,
             focus,
             dock,
+            listing,
+            graph,
             decompiler,
             references,
             go_to,
@@ -355,12 +363,12 @@ impl Workspace {
         let session = self.session.clone();
         if in_decompiler {
             match decompiler.target().cloned() {
-                Some(Target::Variable { function, name }) => {
+                Some(Target::Variable { function, name, .. }) => {
                     let variable = name.clone();
                     ask_for_text("Rename variable", name, window, cx, move |name, cx| {
                         let params =
                             json!({ "function": function, "variable": variable, "name": name });
-                        session.update(cx, |s, cx| s.edit("rename.variable", params, cx));
+                        session.update(cx, |s, cx| s.edit("variable.update", params, cx));
                     });
                 }
                 Some(Target::Symbol { address, name }) => {
@@ -397,6 +405,87 @@ impl Workspace {
         });
     }
 
+    /// Sets the type of a variable or of data, or the signature of a function.
+    fn set_type(&mut self, _: &SetType, window: &mut Window, cx: &mut Context<Self>) {
+        let session = self.session.clone();
+        let decompiler = self.decompiler.read(cx);
+        let target = decompiler
+            .focus_handle(cx)
+            .contains_focused(window, cx)
+            .then(|| decompiler.target().cloned())
+            .flatten();
+        let address = match target {
+            Some(Target::Variable {
+                function,
+                name,
+                data_type,
+            }) => {
+                let title = format!("Type of {name}");
+                ask_for_text(title, data_type, window, cx, move |text, cx| {
+                    let params = json!({ "function": function, "variable": name, "type": text });
+                    session.update(cx, |s, cx| s.edit("variable.update", params, cx));
+                });
+                return;
+            }
+            Some(Target::Symbol { address, .. }) => Some(SharedString::from(address)),
+            None => session.read(cx).cursor().cloned(),
+        };
+        let Some(address) = address else { return };
+        let params = json!({ "address": address });
+        let now = session.read(cx).request::<TypeAt>("type.at", params);
+        self.when_known(now, window, cx, move |now, window, cx| {
+            let title = if now.function {
+                "Signature"
+            } else {
+                "Type of this data"
+            };
+            ask_for_text(title, now.text, window, cx, move |text, cx| {
+                let params = json!({ "address": address, "text": text });
+                session.update(cx, |s, cx| s.edit("type.apply", params, cx));
+            });
+        });
+    }
+
+    fn new_type(&mut self, _: &NewType, window: &mut Window, cx: &mut Context<Self>) {
+        if self.session.read(cx).program.is_some() {
+            let start = "struct new_type {\n    int first;\n};\n";
+            type_dialog(self.session.clone(), None, start.into(), window, cx);
+        }
+    }
+
+    fn edit_type(&mut self, action: &EditType, window: &mut Window, cx: &mut Context<Self>) {
+        let session = self.session.clone();
+        let path = action.0.clone();
+        let params = json!({ "path": path });
+        let source = session
+            .read(cx)
+            .request::<TypeSource>("type.source", params);
+        self.when_known(source, window, cx, move |known, window, cx| {
+            type_dialog(session, Some((path, known.name)), known.source, window, cx);
+        });
+    }
+
+    /// Continues with an answer from the engine, or shows why there is none.
+    fn when_known<T: 'static>(
+        &self,
+        answer: impl Future<Output = engine::Result<T>> + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(T, &mut Window, &mut App) + 'static,
+    ) {
+        let session = self.session.clone();
+        cx.spawn_in(window, async move |_, cx| {
+            let answer = answer.await;
+            cx.update(|window, cx| match answer {
+                Ok(answer) => then(answer, window, cx),
+                Err(error) => session.update(cx, |session, cx| {
+                    session.notice(Level::Error, error.to_string(), cx);
+                }),
+            })
+        })
+        .detach_and_log_err(cx);
+    }
+
     fn edit_comment(&mut self, _: &EditComment, window: &mut Window, cx: &mut Context<Self>) {
         self.with_rows_at_cursor(window, cx, |address, page, session, window, cx| {
             let comment = page
@@ -426,16 +515,9 @@ impl Workspace {
         let page = session
             .read(cx)
             .request::<ListingPage>("listing.at", json!({ "address": address }));
-        cx.spawn_in(window, async move |_, cx| {
-            let page = page.await;
-            cx.update(|window, cx| match page {
-                Ok(page) => then(address, page, session, window, cx),
-                Err(error) => session.update(cx, |session, cx| {
-                    session.notice(Level::Error, error.to_string(), cx);
-                }),
-            })
-        })
-        .detach_and_log_err(cx);
+        self.when_known(page, window, cx, |page, window, cx| {
+            then(address, page, session, window, cx);
+        });
     }
 
     fn show_references(&mut self, _: &ShowReferences, window: &mut Window, cx: &mut Context<Self>) {
@@ -461,6 +543,20 @@ impl Workspace {
             }
             dock.select_panel(panel, window, cx);
         });
+    }
+
+    /// Switches between the listing and the graph, like the space bar in other tools.
+    fn toggle_graph(&mut self, _: &ToggleGraph, window: &mut Window, cx: &mut Context<Self>) {
+        let graph = self.graph.focus_handle(cx);
+        let (panel, focus) = if graph.contains_focused(window, cx) {
+            (self.listing.entity_id(), self.listing.focus_handle(cx))
+        } else {
+            (self.graph.entity_id(), graph)
+        };
+        self.dock.update(cx, |dock, cx| {
+            dock.select_panel(panel.into(), window, cx);
+        });
+        window.focus(&focus, cx);
     }
 
     fn copy_address(&mut self, _: &CopyAddress, _: &mut Window, cx: &mut Context<Self>) {
@@ -511,6 +607,9 @@ impl Workspace {
                         .separator()
                         .menu_with_enable("Rename or add label…", Box::new(Rename), has_program)
                         .menu_with_enable("Edit comment…", Box::new(EditComment), has_program)
+                        .menu_with_enable("Set type or signature…", Box::new(SetType), has_program)
+                        .separator()
+                        .menu_with_enable("New type…", Box::new(NewType), has_program)
                 }))
                 .child(menu_button("Navigate").dropdown_menu(move |menu, _, _| {
                     menu.menu_with_enable("Go to…", Box::new(GoTo), has_program)
@@ -518,6 +617,7 @@ impl Workspace {
                         .menu_with_enable("Forward", Box::new(GoForward), can_forward)
                         .separator()
                         .menu_with_enable("Show references", Box::new(ShowReferences), has_program)
+                        .menu_with_enable("Listing or graph", Box::new(ToggleGraph), has_program)
                 }))
                 .child(menu_button("Analysis").dropdown_menu(move |menu, _, _| {
                     menu.menu_with_enable("Analyze…", Box::new(Analyze), idle && has_program)
@@ -649,12 +749,13 @@ fn prompt_for_file(prompt: &'static str, cx: &App) -> ChosenPaths {
 
 /// Asks for one line of text. Enter accepts it.
 fn ask_for_text(
-    title: &'static str,
+    title: impl Into<SharedString>,
     initial: String,
     window: &mut Window,
     cx: &mut App,
     accept: impl Fn(String, &mut App) + 'static,
 ) {
+    let title = title.into();
     let input = cx.new(|cx| InputState::new(window, cx).default_value(initial.clone()));
     let first_time = Cell::new(true);
     let accept = Rc::new(accept);
@@ -676,7 +777,7 @@ fn ask_for_text(
         };
         let on_enter = submit.clone();
         dialog
-            .title(title)
+            .title(title.clone())
             .child(Input::new(&input))
             .on_ok(move |_, _, cx| {
                 on_enter(cx);
@@ -695,6 +796,89 @@ fn ask_for_text(
                             submit(cx);
                         },
                     )),
+            )
+    });
+}
+
+/// Edits types as C. `known` is the path and name of the type to change, if it is not a new one.
+fn type_dialog(
+    session: Entity<Session>,
+    known: Option<(String, String)>,
+    source: String,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let editor = cx.new(|cx| {
+        EditorState::new(window, cx)
+            .language("c")
+            .default_value(source)
+    });
+    let problem = cx.new(|_| None::<SharedString>);
+    let first_time = Cell::new(true);
+    window.open_dialog(cx, move |dialog, window, cx| {
+        if first_time.replace(false) {
+            editor.update(cx, |editor, cx| editor.focus(window, cx));
+        }
+        let title = match &known {
+            Some((_, name)) => format!("Edit {name}"),
+            None => "New type".into(),
+        };
+        let save = {
+            let (session, editor, problem) = (session.clone(), editor.clone(), problem.clone());
+            let path = known.as_ref().map(|(path, _)| path.clone());
+            move |window: &mut Window, cx: &mut App| {
+                let mut params = json!({ "source": editor.read(cx).value().to_string() });
+                if let Some(path) = &path {
+                    params["path"] = json!(path);
+                }
+                let answer = session.read(cx).request::<EditState>("type.define", params);
+                let problem = problem.clone();
+                window
+                    .spawn(cx, async move |cx| {
+                        let answer = answer.await;
+                        cx.update(|window, cx| match answer {
+                            Ok(_) => window.close_dialog(cx),
+                            // Keep the text, so it can be corrected.
+                            Err(error) => {
+                                problem.update(cx, |problem, _| {
+                                    *problem = Some(error.to_string().into());
+                                });
+                                window.refresh();
+                            }
+                        })
+                    })
+                    .detach_and_log_err(cx);
+            }
+        };
+        dialog
+            .title(title)
+            .w(px(760.))
+            .overlay_closable(false)
+            .child(
+                div()
+                    .v_flex()
+                    .gap_2()
+                    .child(Editor::new(&editor).h(px(400.)))
+                    .children(
+                        problem
+                            .read(cx)
+                            .clone()
+                            .map(|text| div().text_sm().text_color(cx.theme().danger).child(text)),
+                    ),
+            )
+            .footer(
+                DialogFooter::new()
+                    .child(
+                        Button::new("cancel")
+                            .label("Cancel")
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    )
+                    .child(
+                        Button::new("save")
+                            .primary()
+                            .label("Save")
+                            .on_click(move |_, window, cx| save(window, cx)),
+                    ),
             )
     });
 }
@@ -829,8 +1013,17 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::quit))
             .on_action(cx.listener(Self::rename))
             .on_action(cx.listener(Self::edit_comment))
+            .on_action(cx.listener(Self::set_type))
+            .on_action(cx.listener(Self::new_type))
+            .on_action(cx.listener(Self::edit_type))
+            .on_action(cx.listener(|this, action: &DeleteType, _, cx| {
+                let params = json!({ "path": action.0 });
+                this.session
+                    .update(cx, |s, cx| s.edit("type.delete", params, cx));
+            }))
             .on_action(cx.listener(Self::show_references))
             .on_action(cx.listener(Self::copy_address))
+            .on_action(cx.listener(Self::toggle_graph))
             .on_action(cx.listener(|this, _: &Analyze, window, cx| {
                 this.choose_analysis(window, cx);
             }))

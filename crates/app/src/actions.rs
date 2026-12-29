@@ -17,7 +17,10 @@ actions!(
         GoForward,
         Rename,
         EditComment,
+        SetType,
+        NewType,
         ShowReferences,
+        ToggleGraph,
         CopyAddress,
         CursorUp,
         CursorDown,
@@ -31,9 +34,19 @@ actions!(
 #[action(namespace = rustghidra, no_json)]
 pub struct OpenProgram(pub String);
 
+/// Opens the editor for the type at a path.
+#[derive(Action, Clone, PartialEq)]
+#[action(namespace = rustghidra, no_json)]
+pub struct EditType(pub String);
+
+#[derive(Action, Clone, PartialEq)]
+#[action(namespace = rustghidra, no_json)]
+pub struct DeleteType(pub String);
+
 pub fn bind_keys(cx: &mut App) {
     let anywhere = None;
-    let code = Some("Listing || Decompiler");
+    let code = Some("Listing || Graph || Decompiler");
+    let assembly = Some("Listing || Graph");
     let listing = Some("Listing");
     cx.bind_keys([
         KeyBinding::new("ctrl-n", NewProject, anywhere),
@@ -48,9 +61,11 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-shift-z", Redo, code),
         KeyBinding::new("g", GoTo, code),
         KeyBinding::new("l", Rename, code),
+        KeyBinding::new("y", SetType, code),
         KeyBinding::new("x", ShowReferences, code),
-        KeyBinding::new(";", EditComment, listing),
-        KeyBinding::new("a", Analyze, listing),
+        KeyBinding::new("space", ToggleGraph, assembly),
+        KeyBinding::new(";", EditComment, assembly),
+        KeyBinding::new("a", Analyze, assembly),
         KeyBinding::new("up", CursorUp, listing),
         KeyBinding::new("down", CursorDown, listing),
         KeyBinding::new("pageup", PageUp, listing),

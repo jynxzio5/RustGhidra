@@ -12,7 +12,8 @@ use serde_json::json;
 use super::{CHARACTER_WIDTH, ROW_HEIGHT, RowScroll, RowView, dock_panel, empty, row_view};
 use crate::{
     actions::{
-        CopyAddress, CursorDown, CursorUp, EditComment, PageDown, PageUp, Rename, ShowReferences,
+        CopyAddress, CursorDown, CursorUp, EditComment, PageDown, PageUp, Rename, SetType,
+        ShowReferences,
     },
     palette::Palette,
     session::{Session, SessionEvent},
@@ -419,6 +420,7 @@ impl Render for ListingPanel {
             .context_menu(|menu, _, _| {
                 menu.menu("Rename or add label", Box::new(Rename))
                     .menu("Edit comment", Box::new(EditComment))
+                    .menu("Set type or signature", Box::new(SetType))
                     .separator()
                     .menu("Show references", Box::new(ShowReferences))
                     .menu("Copy address", Box::new(CopyAddress))

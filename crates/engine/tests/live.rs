@@ -86,6 +86,18 @@ fn every_answer_decodes() {
         assert_eq!(entry.as_ref(), Some(&function.address));
         let code: Decompiled = engine.request("decompile", at.clone()).await.unwrap();
         assert!(code.lines.iter().any(|line| !line.tokens.is_empty()));
+        let graph: FunctionGraph = engine.request("graph.function", at.clone()).await.unwrap();
+        assert_eq!(graph.address, function.address);
+        assert_eq!(graph.blocks[0].address, function.address);
+        assert!(graph.blocks.iter().all(|block| !block.rows.is_empty()));
+        assert!(
+            graph
+                .edges
+                .iter()
+                .all(|e| e.from.max(e.to) < graph.blocks.len())
+        );
+        // Every block but the entry has to be reached from somewhere.
+        assert!((1..graph.blocks.len()).all(|n| graph.edges.iter().any(|edge| edge.to == n)));
         let _: Rows<Xref> = engine.request("xrefs", at).await.unwrap();
         let range = json!({ "address": function.address, "length": 32 });
         let bytes: Bytes = engine.request("bytes", range).await.unwrap();
@@ -110,5 +122,183 @@ fn every_answer_decodes() {
         );
         let late = engine.request::<Value>("engine.info", json!({})).await;
         assert!(matches!(late, Err(Error::Stopped)));
+    });
+}
+
+#[test]
+#[ignore = "needs a built engine"]
+fn types_survive_editing() {
+    let folder = TempFolder::new("types");
+    let sample = env::var("RUSTGHIDRA_SAMPLE").expect("RUSTGHIDRA_SAMPLE");
+    let (engine, _events) = Engine::start(&Install::find().unwrap(), None).unwrap();
+
+    block_on(async {
+        let project = json!({ "directory": folder.0, "name": "types" });
+        let _: ProjectInfo = engine.request("project.create", project).await.unwrap();
+        let file = json!({ "file": sample });
+        let imported: Imported = engine.request("import.run", file).await.unwrap();
+        let open = json!({ "path": imported.path });
+        let _: ProgramInfo = engine.request("program.open", open).await.unwrap();
+        let _: AnalysisResult = engine.request("analysis.run", json!({})).await.unwrap();
+
+        let types = async || -> Vec<DataType> {
+            let types: Rows<DataType> = engine.request("types", json!({})).await.unwrap();
+            types.rows
+        };
+        let source = async |path: &str| -> String {
+            let source: TypeSource = engine
+                .request("type.source", json!({ "path": path }))
+                .await
+                .unwrap();
+            source.source
+        };
+
+        let define = async |path: Option<&str>, source: &str| -> Result<EditState> {
+            let mut params = json!({ "source": source });
+            if let Some(path) = path {
+                params["path"] = json!(path);
+            }
+            engine.request("type.define", params).await
+        };
+        let list = async || -> Vec<String> {
+            let all = types().await;
+            let mut all: Vec<_> = all
+                .iter()
+                .map(|t| format!("{} {} {}", t.path, t.kind, t.size))
+                .collect();
+            all.sort();
+            all
+        };
+
+        // Accepting any type unchanged has to leave it, and all others, as they were.
+        let known = types().await;
+        let before = list().await;
+        assert!(known.iter().any(|t| t.kind == "struct"));
+        let mut refused = 0;
+        for known in &known {
+            let old = source(&known.path).await;
+            match define(Some(&known.path), &old).await {
+                Ok(_) => assert_eq!(source(&known.path).await, old, "{}", known.path),
+                Err(Error::Refused { kind, .. }) if kind == "rejected" => refused += 1,
+                Err(error) => panic!("{}: {error}", known.path),
+            }
+        }
+        assert_eq!(list().await, before);
+        assert!(
+            refused * 10 < known.len(),
+            "{refused} types cannot be edited"
+        );
+
+        // Nested types, a name from each side of the braces, comments, flags above 2^31.
+        let written = "struct inner { char tag; int value; };\n\
+            typedef struct {\n    struct inner first; // the head\n    struct inner *next;\n\
+            \x20   int flag:3; /* three bits */\n} outer;\n\
+            enum flags {\n    LOW = 1,\n    HIGH = 0x80000000, // the top bit\n};\n\
+            typedef struct inner *inner_pointer;";
+        define(None, written).await.unwrap();
+        assert_eq!(
+            source("/inner").await,
+            "struct inner {\n    /* 0x0 */ char tag;\n    /* 0x4 */ int value;\n};\n"
+        );
+        let outer = source("/outer").await;
+        for part in [
+            "first; // the head",
+            "/* 0x8 */ inner *next;",
+            "int flag:3; // three bits",
+        ] {
+            assert!(outer.contains(part), "{part} is not in {outer}");
+        }
+        assert!(
+            source("/flags")
+                .await
+                .contains("HIGH = 0x80000000, // the top bit")
+        );
+
+        // A new name is a rename, and what uses the type follows.
+        let renamed = source("/inner").await.replace("inner", "node");
+        define(Some("/inner"), &renamed).await.unwrap();
+        assert!(source("/outer").await.contains("node *next;"));
+        assert!(source("/inner_pointer").await.contains("typedef node *"));
+        assert!(!types().await.iter().any(|t| t.name == "inner"));
+        let taken = source("/node").await.replace("node", "outer");
+        assert!(define(Some("/node"), &taken).await.is_err());
+
+        // Gaps are written out, stay gaps, and hold later fields in place.
+        let gaps = "#pragma pack(1)\nstruct gaps {\n    char a;\n    undefined gap_0x1[7];\n    int b;\n};";
+        define(None, gaps).await.unwrap();
+        let gaps = source("/gaps").await;
+        assert!(gaps.contains("/* 0x8 */ int b;"), "{gaps}");
+
+        // Mistakes say what is wrong and change nothing.
+        let before = list().await;
+        for wrong in [
+            "struct broken { int a }",
+            "struct s { missing_type a; };",
+            "",
+            "int x;",
+        ] {
+            match define(None, wrong).await {
+                Err(Error::Refused { kind, message }) => {
+                    assert!(
+                        kind == "rejected" && !message.is_empty(),
+                        "{wrong}: {kind} {message}"
+                    );
+                }
+                other => panic!("{wrong}: {other:?}"),
+            }
+        }
+        assert_eq!(list().await, before);
+
+        // Types reach functions, variables and data.
+        let functions: Rows<Function> = engine.request("functions", json!({})).await.unwrap();
+        let function = functions
+            .rows
+            .iter()
+            .find(|f| !f.thunk && f.size > 200)
+            .unwrap();
+        let at = json!({ "address": function.address });
+        let signature = async || -> TypeAt { engine.request("type.at", at.clone()).await.unwrap() };
+        assert!(signature().await.function);
+        let params =
+            json!({ "address": function.address, "text": "int start_here(node *head, flags how)" });
+        let _: EditState = engine.request("type.apply", params).await.unwrap();
+        assert_eq!(
+            signature().await.text,
+            "int start_here(node * head, flags how)"
+        );
+        let code: Decompiled = engine.request("decompile", at.clone()).await.unwrap();
+        let (variable, old) = code
+            .lines
+            .iter()
+            .flat_map(|line| &line.tokens)
+            .find_map(|t| Some((t.variable.clone()?, t.variable_type.clone()?)))
+            .unwrap();
+        let params = json!({
+            "function": function.address, "variable": variable, "name": "renamed_here", "type": old,
+        });
+        let _: EditState = engine.request("variable.update", params).await.unwrap();
+        let code: Decompiled = engine.request("decompile", at).await.unwrap();
+        assert!(
+            code.lines
+                .iter()
+                .flat_map(|line| &line.tokens)
+                .any(|t| t.variable.as_deref() == Some("renamed_here"))
+        );
+
+        let strings: Rows<DefinedString> = engine.request("strings", json!({})).await.unwrap();
+        let data = json!({ "address": strings.rows[0].address });
+        let old: TypeAt = engine.request("type.at", data.clone()).await.unwrap();
+        assert!(!old.function && !old.text.is_empty());
+        let params = json!({ "address": strings.rows[0].address, "text": "byte[2]" });
+        let _: EditState = engine.request("type.apply", params).await.unwrap();
+        let new: TypeAt = engine.request("type.at", data).await.unwrap();
+        assert_eq!(new.text, "byte[2]");
+
+        let _: EditState = engine
+            .request("type.delete", json!({ "path": "/gaps" }))
+            .await
+            .unwrap();
+        assert!(!types().await.iter().any(|t| t.name == "gaps"));
+        engine.shut_down();
     });
 }

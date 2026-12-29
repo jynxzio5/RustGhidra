@@ -1,8 +1,14 @@
 //! Our own colors: warm rust accents on cool slate.
 
+use std::sync::Arc;
+
 use engine::TokenColor;
 use gpui::{App, Hsla, rgb};
-use gpui_component::{Theme, ThemeMode};
+use gpui_component::{
+    Theme, ThemeMode,
+    highlighter::{HighlightTheme, SyntaxColors},
+};
+use serde_json::json;
 
 pub struct Palette {
     pub address: Hsla,
@@ -15,6 +21,9 @@ pub struct Palette {
     pub comment: Hsla,
     pub cursor_line: Hsla,
     pub same_name: Hsla,
+    pub arrow: Hsla,
+    pub arrow_taken: Hsla,
+    pub arrow_not_taken: Hsla,
 }
 
 fn color(hex: u32) -> Hsla {
@@ -34,11 +43,18 @@ impl Palette {
             comment: color(0x7f9b7a),
             cursor_line: color(0x2a3444),
             same_name: color(0x4a3a2e),
+            arrow: color(0x7c8da3),
+            arrow_taken: color(0x74ab78),
+            arrow_not_taken: color(0xcf6f5d),
         }
     }
 
     pub fn token(kind: TokenColor) -> Hsla {
-        color(match kind {
+        color(Self::token_hex(kind))
+    }
+
+    fn token_hex(kind: TokenColor) -> u32 {
+        match kind {
             TokenColor::Keyword => 0xe2935d,
             TokenColor::Comment => 0x7f9b7a,
             TokenColor::Type => 0x86b7a5,
@@ -50,13 +66,45 @@ impl Palette {
             TokenColor::Error => 0xe5705f,
             TokenColor::Special => 0xd9b872,
             TokenColor::Default => 0xa9b5c3,
-        })
+        }
     }
+}
+
+/// Colors for C in the type editor, the same as in the decompiler.
+fn editor_theme() -> HighlightTheme {
+    let mut theme = (*HighlightTheme::default_dark()).clone();
+    let style = &mut theme.style;
+    style.editor_background = Some(color(0x141922));
+    style.editor_gutter_background = Some(color(0x141922));
+    style.editor_foreground = Some(color(0xc9d3de));
+    style.editor_active_line = Some(color(0x1d2430));
+    style.editor_line_number = Some(color(0x56647a));
+    style.editor_active_line_number = Some(color(0x8593a5));
+    let token = |kind| json!({ "color": format!("#{:06x}", Palette::token_hex(kind)) });
+    let syntax = json!({
+        "comment": token(TokenColor::Comment),
+        "constant": token(TokenColor::Constant),
+        "function": token(TokenColor::Function),
+        "keyword": token(TokenColor::Keyword),
+        "number": token(TokenColor::Constant),
+        "operator": token(TokenColor::Default),
+        "preproc": token(TokenColor::Special),
+        "property": token(TokenColor::Variable),
+        "punctuation": token(TokenColor::Default),
+        "type": token(TokenColor::Type),
+        "variable": token(TokenColor::Variable),
+    });
+    match serde_json::from_value::<SyntaxColors>(syntax) {
+        Ok(syntax) => style.syntax = syntax,
+        Err(error) => eprintln!("Editor colors: {error}"),
+    }
+    theme
 }
 
 pub fn apply(cx: &mut App) {
     Theme::change(ThemeMode::Dark, None, cx);
     Theme::update(cx, |theme| {
+        theme.highlight_theme = Arc::new(editor_theme());
         let c = &mut theme.colors;
         c.background = color(0x171c24);
         c.foreground = color(0xd5dde6);
@@ -87,4 +135,16 @@ pub fn apply(cx: &mut App) {
         c.table_active_border = color(0xc8642f);
         c.table_hover = color(0x202836);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_editor_takes_our_colors() {
+        let style = editor_theme().style;
+        assert!(style.syntax.keyword.is_some() && style.syntax.type_.is_some());
+        assert_ne!(style.syntax, HighlightTheme::default_dark().style.syntax);
+    }
 }

@@ -16,11 +16,15 @@ version for Windows and Linux.
 
 - Imports Windows, Linux, macOS and raw files for dozens of processors, and analyzes them
 - Assembly listing with clickable addresses
+- Function graph, next to the listing
 - Decompiler with clickable functions and variables
+- Structures, enums and other types, edited as C
 - Functions, symbols, strings, references and bytes, all with filters
-- Rename, comment, undo and redo, saved in a project
+- Rename, retype, comment, undo and redo, saved in a project
 
-Still to come: a type and structure editor, function graphs, patching and scripts.
+![The graph of a function](docs/graph.png)
+
+Still to come: patching and scripts.
 
 ## For AI agents
 
@@ -56,10 +60,13 @@ server never changes the program file, runs the program or opens a network port.
 | Ctrl+N / Ctrl+O | New / open project | G or Ctrl+G | Go to address or symbol |
 | Ctrl+I | Import a file | Alt+Left / Alt+Right | Back / forward |
 | Ctrl+S | Save | L | Rename, or add a label |
-| Ctrl+Z / Ctrl+Y | Undo / redo | ; | Comment |
-| A | Analyze | X | Show references |
+| Ctrl+Z / Ctrl+Y | Undo / redo | Y | Set a type or signature |
+| A | Analyze | ; | Comment |
+| Space | Listing or graph | X | Show references |
 
-Double-click a function in the decompiler to follow it. Shift and the wheel scroll sideways.
+Double-click a function in the decompiler to follow it, or a type in the Types tab to edit it. Shift
+and the wheel scroll sideways. In the graph, drag to move around, and hold Ctrl with the wheel to
+zoom.
 
 ## Build it yourself
 

@@ -1,24 +1,30 @@
 use std::cmp::Ordering;
 
-use engine::{DefinedString, Function, Rows, Symbol, Xref};
+use engine::{DataType, DefinedString, Function, Rows, Symbol, Xref};
 use gpui::{
     App, AppContext, Context, Entity, FocusHandle, InteractiveElement, IntoElement, ParentElement,
     Render, SharedString, Styled, Task, Window, div, px,
 };
 use gpui_component::{
-    ActiveTheme, Sizable, StyledExt, h_flex,
+    ActiveTheme, Disableable, Sizable, StyledExt,
+    button::{Button, ButtonVariants},
+    h_flex,
     input::{Input, InputEvent, InputState},
     table::{Column, ColumnSort, DataTable, TableDelegate, TableEvent, TableState},
 };
 use serde_json::json;
 
 use super::{dock_panel, empty, listing::mono};
-use crate::session::{Session, SessionEvent};
+use crate::{
+    actions::{DeleteType, EditType, NewType},
+    session::{Session, SessionEvent},
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum TableKind {
     Functions,
     Symbols,
+    Types,
     Strings,
     References,
 }
@@ -28,6 +34,7 @@ impl TableKind {
         match self {
             Self::Functions => "Functions",
             Self::Symbols => "Symbols",
+            Self::Types => "Types",
             Self::Strings => "Strings",
             Self::References => "References",
         }
@@ -48,6 +55,12 @@ impl TableKind {
                 ("Type", 100.),
                 ("Namespace", 180.),
                 ("Source", 110.),
+            ],
+            Self::Types => &[
+                ("Name", 190.),
+                ("Kind", 75.),
+                ("Size", 60.),
+                ("Category", 220.),
             ],
             Self::Strings => &[
                 ("Address", 130.),
@@ -88,6 +101,7 @@ impl Cell {
 }
 
 struct Row {
+    /// Where the row leads: an address, or the path of a type.
     address: SharedString,
     cells: Vec<Cell>,
     /// Everything searchable, in lower case.
@@ -141,6 +155,18 @@ fn symbol_row(s: Symbol) -> Row {
             text(kind),
             text(s.namespace),
             text(s.source),
+        ],
+    )
+}
+
+fn type_row(t: DataType) -> Row {
+    Row::new(
+        &t.path,
+        vec![
+            text(t.name),
+            text(t.kind),
+            Cell::Number(t.size),
+            text(t.category),
         ],
     )
 }
@@ -262,6 +288,8 @@ pub struct TablePanel {
     error: Option<SharedString>,
     /// For references: the address they lead to.
     subject: Option<SharedString>,
+    /// For types: the path of the selected one.
+    selected: Option<SharedString>,
     load: Option<Task<()>>,
 }
 
@@ -299,15 +327,25 @@ impl TablePanel {
             _ => {}
         })
         .detach();
-        cx.subscribe(&table, |this, table, event, cx| {
-            if let TableEvent::SelectRow(row) = event {
-                let delegate = table.read(cx).delegate();
-                if let Some(&row) = delegate.shown.get(*row) {
-                    let address = delegate.rows[row].address.clone();
-                    this.session
-                        .update(cx, |session, cx| session.navigate(address, cx));
-                }
+        cx.subscribe_in(&table, window, |this, table, event, window, cx| {
+            let (TableEvent::SelectRow(row) | TableEvent::DoubleClickedRow(row)) = event else {
+                return;
+            };
+            let delegate = table.read(cx).delegate();
+            let Some(&row) = delegate.shown.get(*row) else {
+                return;
+            };
+            let place = delegate.rows[row].address.clone();
+            if delegate.kind != TableKind::Types {
+                this.session
+                    .update(cx, |session, cx| session.navigate(place, cx));
+                return;
             }
+            if matches!(event, TableEvent::DoubleClickedRow(_)) {
+                window.dispatch_action(Box::new(EditType(place.to_string())), cx);
+            }
+            this.selected = Some(place);
+            cx.notify();
         })
         .detach();
         cx.subscribe(&filter, |this, filter, event, cx| {
@@ -319,6 +357,7 @@ impl TablePanel {
                     table.clear_selection(cx);
                     cx.notify();
                 });
+                this.selected = None;
                 cx.notify();
             }
         })
@@ -332,6 +371,7 @@ impl TablePanel {
             truncated: false,
             error: None,
             subject: None,
+            selected: None,
             load: None,
         }
     }
@@ -351,6 +391,7 @@ impl TablePanel {
         match self.table.read(cx).delegate().kind {
             TableKind::Functions => self.fetch("functions", json!({}), function_row, cx),
             TableKind::Symbols => self.fetch("symbols", json!({}), symbol_row, cx),
+            TableKind::Types => self.fetch("types", json!({}), type_row, cx),
             TableKind::Strings => self.fetch("strings", json!({}), string_row, cx),
             TableKind::References => match self.subject.clone() {
                 Some(address) => {
@@ -391,6 +432,7 @@ impl TablePanel {
     fn set_rows(&mut self, rows: Vec<Row>, truncated: bool, cx: &mut Context<Self>) {
         self.truncated = truncated;
         self.error = None;
+        self.selected = None;
         self.table.update(cx, |table, cx| {
             table.delegate_mut().rows = rows;
             table.delegate_mut().refresh();
@@ -401,9 +443,40 @@ impl TablePanel {
     }
 }
 
+/// Buttons for the types list. `selected` is the path of the selected type.
+fn type_buttons(open: bool, selected: Option<SharedString>) -> impl IntoElement {
+    let button = |id: &'static str, label: &'static str| Button::new(id).label(label).xsmall();
+    let path = selected.clone().unwrap_or_default().to_string();
+    let (edit, delete) = (EditType(path.clone()), DeleteType(path));
+    h_flex()
+        .gap_1()
+        .child(
+            button("new-type", "New")
+                .disabled(!open)
+                .on_click(|_, window, cx| window.dispatch_action(Box::new(NewType), cx)),
+        )
+        .child(
+            button("edit-type", "Edit")
+                .disabled(selected.is_none())
+                .on_click(move |_, window, cx| window.dispatch_action(Box::new(edit.clone()), cx)),
+        )
+        .child(
+            button("delete-type", "Delete")
+                .ghost()
+                .disabled(selected.is_none())
+                .on_click(move |_, window, cx| {
+                    window.dispatch_action(Box::new(delete.clone()), cx);
+                }),
+        )
+}
+
 impl Render for TablePanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let delegate = self.table.read(cx).delegate();
+        let buttons = (delegate.kind == TableKind::Types).then(|| {
+            let open = self.session.read(cx).program.is_some();
+            type_buttons(open, self.selected.clone())
+        });
         let (shown, total) = (delegate.shown.len(), delegate.rows.len());
         let count = match (shown == total, self.truncated) {
             (true, false) => format!("{total}"),
@@ -450,7 +523,8 @@ impl Render for TablePanel {
                                 cx.theme().muted_foreground
                             })
                             .child(count),
-                    ),
+                    )
+                    .children(buttons),
             )
             .child(
                 div()

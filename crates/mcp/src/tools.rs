@@ -174,7 +174,8 @@ pub struct ReadMemory {
 pub struct ListTypes {
     /// Regular expression the name has to match. Case is ignored.
     filter: Option<String>,
-    /// Also show the C definitions.
+    /// Also show the C definitions, in a form define_types takes back. Fields called gap_0x... are
+    /// bytes with no known meaning yet.
     definitions: Option<bool>,
     /// 100 if left out.
     limit: Option<usize>,
@@ -182,7 +183,8 @@ pub struct ListTypes {
 
 #[derive(Deserialize, JsonSchema)]
 pub struct DefineTypes {
-    /// C declarations: struct, union, enum and typedef. No preprocessor lines.
+    /// C declarations: struct, union, enum and typedef. The only preprocessor line it can have is
+    /// #pragma pack. A type that exists already is replaced everywhere, so send all its fields.
     source: String,
 }
 

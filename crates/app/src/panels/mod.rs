@@ -1,10 +1,12 @@
 mod decompiler;
+mod graph;
 mod hex;
 mod listing;
 mod project;
 mod tables;
 
 pub use decompiler::{DecompilerPanel, Target};
+pub use graph::GraphPanel;
 pub use hex::HexPanel;
 pub use listing::ListingPanel;
 pub use project::ProjectPanel;

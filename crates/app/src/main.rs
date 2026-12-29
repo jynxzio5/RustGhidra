@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod actions;
+mod graph_layout;
 mod palette;
 mod panels;
 mod scroller;

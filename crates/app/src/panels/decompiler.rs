@@ -11,16 +11,23 @@ use serde_json::json;
 
 use super::{ROW_HEIGHT, dock_panel, empty, listing::mono};
 use crate::{
-    actions::{CopyAddress, Rename, ShowReferences},
+    actions::{CopyAddress, Rename, SetType, ShowReferences},
     palette::Palette,
     session::{Session, SessionEvent},
 };
 
-/// What a rename in this panel would apply to.
+/// What a rename or a new type in this panel would apply to.
 #[derive(Clone, PartialEq)]
 pub enum Target {
-    Variable { function: String, name: String },
-    Symbol { address: String, name: String },
+    Variable {
+        function: String,
+        name: String,
+        data_type: String,
+    },
+    Symbol {
+        address: String,
+        name: String,
+    },
 }
 
 pub struct DecompilerPanel {
@@ -158,6 +165,7 @@ impl DecompilerPanel {
             (Some(name), _, Some(code)) => Some(Target::Variable {
                 function: code.address.clone(),
                 name: name.clone(),
+                data_type: token.variable_type.clone().unwrap_or_default(),
             }),
             (None, Some(address), _) => Some(Target::Symbol {
                 address: address.clone(),
@@ -312,6 +320,8 @@ impl Render for DecompilerPanel {
             )
             .context_menu(|menu, _, _| {
                 menu.menu("Rename", Box::new(Rename))
+                    .menu("Set type or signature", Box::new(SetType))
+                    .separator()
                     .menu("Show references", Box::new(ShowReferences))
                     .menu("Copy address", Box::new(CopyAddress))
             })

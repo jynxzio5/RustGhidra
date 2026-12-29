@@ -198,6 +198,38 @@ pub struct Operand {
 }
 
 #[derive(Clone, Debug, Deserialize)]
+pub struct FunctionGraph {
+    pub address: String,
+    pub name: String,
+    /// The entry comes first.
+    pub blocks: Vec<GraphBlock>,
+    pub edges: Vec<GraphEdge>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct GraphBlock {
+    pub address: String,
+    pub label: Option<String>,
+    pub rows: Vec<ListingRow>,
+}
+
+/// `from` and `to` are positions in the list of blocks.
+#[derive(Clone, Debug, Deserialize)]
+pub struct GraphEdge {
+    pub from: usize,
+    pub to: usize,
+    pub kind: Branch,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Branch {
+    Always,
+    Taken,
+    NotTaken,
+}
+
+#[derive(Clone, Debug, Deserialize)]
 pub struct Location {
     pub address: String,
     pub row: Option<usize>,
@@ -229,6 +261,31 @@ pub struct Symbol {
     pub source: String,
     pub external: bool,
     pub exported: bool,
+}
+
+/// A structure, union, enum, typedef or function type the program knows.
+#[derive(Clone, Debug, Deserialize)]
+pub struct DataType {
+    /// Identifies the type, categories included.
+    pub path: String,
+    pub name: String,
+    pub kind: String,
+    pub category: String,
+    pub size: u64,
+}
+
+/// A type written as C, which can be edited and sent back.
+#[derive(Clone, Debug, Deserialize)]
+pub struct TypeSource {
+    pub name: String,
+    pub source: String,
+}
+
+/// The signature of the function at an address, or the type of the data there.
+#[derive(Clone, Debug, Deserialize)]
+pub struct TypeAt {
+    pub function: bool,
+    pub text: String,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -298,6 +355,8 @@ pub struct CodeToken {
     pub target: Option<String>,
     /// The local variable or parameter this token names.
     pub variable: Option<String>,
+    /// The type of that variable.
+    pub variable_type: Option<String>,
 }
 
 #[cfg(test)]

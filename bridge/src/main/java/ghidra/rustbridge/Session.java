@@ -110,17 +110,19 @@ class Session {
 		r.put("listing.at", query((p, m) -> rowsAt(p)));
 		r.put("goto", query((p, m) -> resolve(p)));
 		r.put("function.at", query((p, m) -> functionAt(p)));
+		r.put("graph.function", query(this::graph));
 		r.put("functions", query((p, m) -> functions(p)));
 		r.put("symbols", query((p, m) -> symbols(p)));
 		r.put("strings", query((p, m) -> strings(p)));
 		r.put("xrefs", query((p, m) -> xrefs(p)));
 		r.put("bytes", query((p, m) -> bytes(p)));
 		r.put("decompile", new Route(Lane.DECOMPILE, (p, m) -> decompile(p)));
-		r.put("rename.variable", new Route(Lane.DECOMPILE, (p, m) -> renameVariable(p)));
+		r.put("variable.update", new Route(Lane.DECOMPILE, (p, m) -> updateVariable(p)));
 		r.put("rename.symbol", query((p, m) -> renameSymbol(p)));
 		r.put("comment.set", query((p, m) -> setComment(p)));
 		r.put("edit.undo", query((p, m) -> undoOrRedo(true)));
 		r.put("edit.redo", query((p, m) -> undoOrRedo(false)));
+		r.putAll(new TypeTools(this).routes());
 		r.putAll(new AgentTools(this).routes());
 		return r;
 	}
@@ -431,7 +433,7 @@ class Session {
 		return first == null ? null : first.toString();
 	}
 
-	private static JsonObject editState(Program program) {
+	static JsonObject editState(Program program) {
 		JsonObject o = new JsonObject();
 		o.addProperty("changed", program.isChanged());
 		o.addProperty("can_undo", program.canUndo());
@@ -670,7 +672,7 @@ class Session {
 		return o;
 	}
 
-	private static Address address(Program program, String text) throws BridgeException {
+	static Address address(Program program, String text) throws BridgeException {
 		Address address = program.getAddressFactory().getAddress(text);
 		if (address == null) {
 			throw new BridgeException("bad_address", "Not an address: " + text);
@@ -728,6 +730,16 @@ class Session {
 	}
 
 	/** Lets the front end tell whether a move stays inside the function it already shows. */
+	private JsonElement graph(JsonObject p, TaskMonitor monitor) throws Exception {
+		Program current = requireProgram();
+		Function function = current.getFunctionManager()
+				.getFunctionContaining(address(current, string(p, "address")));
+		if (function == null) {
+			throw new BridgeException("no_function", "The cursor is not in a function");
+		}
+		return FunctionGraph.of(current, function, monitor);
+	}
+
 	private JsonElement functionAt(JsonObject p) throws BridgeException {
 		Program current = requireProgram();
 		Address address = address(current, string(p, "address"));
@@ -924,6 +936,9 @@ class Session {
 			}
 			else {
 				o.addProperty("variable", symbol.getName());
+				if (symbol.getDataType() != null) {
+					o.addProperty("variable_type", symbol.getDataType().getDisplayName());
+				}
 			}
 		}
 		return o;
@@ -1036,7 +1051,8 @@ class Session {
 			new SetCommentCmd(address, type, text.isBlank() ? null : text));
 	}
 
-	private JsonElement renameVariable(JsonObject p) throws Exception {
+	/** Gives a local variable or parameter a new name, a new type, or both. */
+	private JsonElement updateVariable(JsonObject p) throws Exception {
 		Program current = requireEditable();
 		Address entry = address(current, string(p, "function"));
 		String from = string(p, "variable");
@@ -1060,10 +1076,13 @@ class Session {
 		if (target == null) {
 			throw new BridgeException("not_found", "No variable named " + from);
 		}
+		String name = has(p, "name") ? string(p, "name").trim() : null;
+		DataType type = has(p, "type") ? TypeTools.parse(current, string(p, "type").trim()) : null;
 		boolean applied = false;
-		int transaction = current.startTransaction("Rename Variable");
+		int transaction =
+			current.startTransaction(type == null ? "Rename Variable" : "Set Variable Type");
 		try {
-			updateVariable(target, string(p, "name").trim(), null);
+			updateVariable(target, name, type);
 			applied = true;
 		}
 		finally {

@@ -31,8 +31,6 @@ import ghidra.app.decompiler.*;
 import ghidra.app.decompiler.parallel.DecompilerCallback;
 import ghidra.app.decompiler.parallel.ParallelDecompiler;
 import ghidra.app.util.NamespaceUtils;
-import ghidra.app.util.cparser.C.CParser;
-import ghidra.app.util.parser.FunctionSignatureParser;
 import ghidra.framework.cmd.Command;
 import ghidra.program.model.address.*;
 import ghidra.program.model.data.*;
@@ -43,8 +41,6 @@ import ghidra.program.model.pcode.HighSymbol;
 import ghidra.program.model.symbol.*;
 import ghidra.program.util.DefinedStringIterator;
 import ghidra.rustbridge.BridgeServer.*;
-import ghidra.util.data.DataTypeParser;
-import ghidra.util.data.DataTypeParser.AllowedDataTypes;
 import ghidra.util.task.TaskMonitor;
 
 /**
@@ -829,90 +825,26 @@ class AgentTools {
 		}
 		JsonObject o = hits.toJson();
 		if (has(p, "definitions") && p.get("definitions").getAsBoolean()) {
-			o.addProperty("definitions", definitions(shown));
+			StringBuilder source = new StringBuilder();
+			shown.forEach(type -> source.append(TypeTools.source(type)));
+			o.addProperty("definitions", source.toString());
 		}
 		return o;
 	}
 
-	/** C-like definitions with offsets, which matter more here than source that compiles. */
-	private static String definitions(List<DataType> types) {
-		StringBuilder out = new StringBuilder();
-		for (DataType type : types) {
-			if (type instanceof Composite composite) {
-				out.append(composite instanceof Union ? "union " : "struct ")
-						.append(type.getName())
-						.append(" {\n");
-				for (DataTypeComponent field : composite.getDefinedComponents()) {
-					String name = field.getFieldName();
-					out.append("  /* 0x%x */ %s;".formatted(field.getOffset(),
-						declaration(field.getDataType(),
-							name == null ? field.getDefaultFieldName() : name)));
-					String comment = field.getComment();
-					if (comment != null && !comment.isBlank()) {
-						out.append(" // ").append(comment.replaceAll("\\s+", " "));
-					}
-					out.append('\n');
-				}
-				out.append("};\n");
-			}
-			else if (type instanceof ghidra.program.model.data.Enum values) {
-				out.append("enum ").append(type.getName()).append(" {\n");
-				for (String name : values.getNames()) {
-					out.append("  %s = 0x%x,\n".formatted(name, values.getValue(name)));
-				}
-				out.append("};\n");
-			}
-			else if (type instanceof TypeDef definition) {
-				out.append("typedef %s;\n".formatted(
-					declaration(definition.getDataType(), type.getName())));
-			}
-			else if (type instanceof FunctionDefinition function) {
-				out.append("typedef ").append(function.getPrototypeString()).append(";\n");
-			}
-		}
-		return out.toString();
-	}
-
-	private static String declaration(DataType type, String name) {
-		if (type instanceof BitFieldDataType bits) {
-			return bits.getBaseDataType().getDisplayName() + " " + name + ":" +
-				bits.getDeclaredBitSize();
-		}
-		StringBuilder lengths = new StringBuilder();
-		while (type instanceof Array array) {
-			lengths.append('[').append(array.getNumElements()).append(']');
-			type = array.getDataType();
-		}
-		return type.getDisplayName() + " " + name + lengths;
-	}
-
 	private JsonElement defineTypes(JsonObject p, TaskMonitor monitor) throws Exception {
 		Program program = session.requireEditable();
-		DataTypeManager types = program.getDataTypeManager();
-		CParser parser = new CParser(types, true, null);
+		JsonArray names = new JsonArray();
 		boolean applied = false;
 		int transaction = program.startTransaction("Define Types");
 		try {
-			parser.parse(string(p, "source"));
-			applied = parser.didParseSucceed();
-		}
-		catch (ghidra.app.util.cparser.C.ParseException e) {
-			// The parser goes on to list every token it would have accepted.
-			throw new BridgeException("rejected",
-				e.getMessage().split("Was expecting")[0].trim());
+			for (DataType type : TypeTools.define(program, string(p, "source"), null)) {
+				names.add(type.getName() + " (" + type.getLength() + " bytes)");
+			}
+			applied = true;
 		}
 		finally {
 			program.endTransaction(transaction, applied);
-		}
-		if (!applied) {
-			throw new BridgeException("rejected", parser.getParseMessages());
-		}
-		JsonArray names = new JsonArray();
-		List<DataType> defined = new ArrayList<>(parser.getComposites().values());
-		defined.addAll(parser.getEnums().values());
-		defined.addAll(parser.getTypes().values());
-		for (DataType type : defined) {
-			names.add(type.getName() + " (" + type.getLength() + " bytes)");
 		}
 		finish(program, monitor);
 		JsonObject o = new JsonObject();
@@ -942,9 +874,6 @@ class AgentTools {
 	/** Applies a batch as one undo step. An item that fails is reported and the rest go on. */
 	private JsonElement edit(JsonObject p, TaskMonitor monitor) throws Exception {
 		Program program = session.requireEditable();
-		DataTypeManager types = program.getDataTypeManager();
-		DataTypeParser typeParser =
-			new DataTypeParser(types, types, null, AllowedDataTypes.FIXED_LENGTH);
 		JsonArray results = new JsonArray();
 		// Every name means what it meant when the request was made, whatever is renamed first.
 		Map<String, Address> places = resolveAll(program, p);
@@ -975,7 +904,7 @@ class AgentTools {
 					decompiled.put(function.getEntryPoint(), high);
 				}
 				String name = has(item, "name") ? string(item, "name").trim() : null;
-				DataType type = has(item, "type") ? typeParser.parse(string(item, "type")) : null;
+				DataType type = has(item, "type") ? TypeTools.parse(program, string(item, "type")) : null;
 				String variable = string(item, "variable");
 				updateVariable(variable(high, variable), name, type);
 				return function.getName(true) + ": " + variable +
@@ -988,19 +917,13 @@ class AgentTools {
 				if (function == null) {
 					throw new BridgeException("no_function", "There is no function at " + address);
 				}
-				FunctionDefinitionDataType signature = new FunctionSignatureParser(types, null)
-						.parse(function.getSignature(), string(item, "signature"));
-				run(program, new ApplyFunctionSignatureCmd(function.getEntryPoint(), signature,
-					SourceType.USER_DEFINED, true, false, DataTypeConflictHandler.DEFAULT_HANDLER,
-					FunctionRenameOption.RENAME));
+				TypeTools.applySignature(program, function, string(item, "signature"));
 				return function.getEntryPoint() + " is now " +
 					function.getPrototypeString(false, false);
 			});
 			each(p, "data", results, item -> {
 				Address address = place(program, places, string(item, "address"));
-				DataType type = typeParser.parse(string(item, "type"));
-				DataUtilities.createData(program, address, type, -1,
-					DataUtilities.ClearDataMode.CLEAR_ALL_CONFLICT_DATA);
+				DataType type = TypeTools.applyData(program, address, string(item, "type"));
 				return address + " is now " + type.getDisplayName();
 			});
 			each(p, "comments", results, item -> {
