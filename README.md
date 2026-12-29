@@ -20,8 +20,34 @@ version for Windows and Linux.
 - Functions, symbols, strings, references and bytes, all with filters
 - Rename, comment, undo and redo, saved in a project
 
-Still to come: access for AI agents, a type and structure editor, function graphs, patching and
-scripts.
+Still to come: a type and structure editor, function graphs, patching and scripts.
+
+## For AI agents
+
+`rustghidra-mcp`, in the same download, gives AI agents the whole engine through the
+[Model Context Protocol](https://modelcontextprotocol.io). To add it to Claude Code:
+
+```
+claude mcp add rustghidra -- /path/to/rustghidra-mcp
+```
+
+Other agents take the same program as a stdio MCP server. Then ask for something like "open
+`/path/to/program` and find out how it checks its licence". The agent opens and analyzes programs
+itself. The window does not have to be open.
+
+| Tools | What an agent can do with them |
+| --- | --- |
+| `open_program`, `wait_for_analysis`, `overview` | Import, analyze and get to know a program |
+| `list_functions`, `decompile`, `disassemble`, `read_memory` | Read code, many functions in one call |
+| `search`, `find_bytes` | Search names, strings, comments, assembly, decompiled C and bytes |
+| `references`, `call_graph` | Follow what uses what |
+| `edit`, `define_types`, `list_types`, `undo` | Rename, retype, comment and add structures, in batches |
+| `export_program` | Write all decompiled C to a folder, to read with ordinary file tools |
+
+Agents keep their work in their own projects, in `%LOCALAPPDATA%\rustGhidra\projects` on Windows and
+`~/.local/share/rustGhidra/projects` on Linux. Open one in the app to see what an agent found, or
+give an agent the path of your own project. Only one of them can have a project open at a time. The
+server never changes the program file, runs the program or opens a network port.
 
 ## Shortcuts
 
@@ -52,6 +78,7 @@ in `bridge`, run `python scripts/engine.py --bridge`.
 | Folder | What is in it |
 | --- | --- |
 | `crates/app` | The window, panels, menus and shortcuts |
+| `crates/mcp` | The server for AI agents |
 | `crates/engine` | Starts the analysis engine and gives Rust typed access to it |
 | `bridge` | The Java side of that connection |
 | `scripts` | Prepares the engine and makes the packages |

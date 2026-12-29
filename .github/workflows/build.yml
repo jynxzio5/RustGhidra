@@ -12,7 +12,7 @@ permissions:
   contents: read
 
 env:
-  VERSION: 0.1.${{ github.run_number }}
+  RUSTGHIDRA_VERSION: 0.1.${{ github.run_number }}
 
 defaults:
   run:
@@ -145,5 +145,5 @@ jobs:
             printf '%s\n\n' "$CHANGES" | grep -v '^Co-Authored-By:' || true
             echo 'Unpack the file for your system and start `rustghidra`. Java is included.'
           } > ../notes.md
-          gh release create "v$VERSION" * --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
-            --title "rustGhidra $VERSION" --notes-file ../notes.md
+          gh release create "v$RUSTGHIDRA_VERSION" * --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "rustGhidra $RUSTGHIDRA_VERSION" --notes-file ../notes.md

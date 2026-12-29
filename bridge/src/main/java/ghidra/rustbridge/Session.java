@@ -19,6 +19,8 @@ import java.util.function.BiConsumer;
 
 import com.google.gson.*;
 
+import db.DBChangeSet;
+
 import ghidra.app.cmd.comments.SetCommentCmd;
 import ghidra.app.cmd.function.SetFunctionNameCmd;
 import ghidra.app.cmd.label.AddLabelCmd;
@@ -35,6 +37,8 @@ import ghidra.framework.options.OptionType;
 import ghidra.framework.options.Options;
 import ghidra.framework.project.DefaultProjectManager;
 import ghidra.program.model.address.Address;
+import ghidra.program.database.ProgramDB;
+import ghidra.program.model.data.DataType;
 import ghidra.program.model.data.StringDataInstance;
 import ghidra.program.model.lang.LanguageCompilerSpecPair;
 import ghidra.program.model.listing.*;
@@ -66,6 +70,8 @@ class Session {
 
 	private volatile Project project;
 	private volatile Program program;
+	/** Whether unsaved changes are meant to be kept when the front end goes away. */
+	private volatile boolean saveOnExit;
 	private volatile boolean analyzing;
 
 	// Used only on the query lane.
@@ -115,6 +121,7 @@ class Session {
 		r.put("comment.set", query((p, m) -> setComment(p)));
 		r.put("edit.undo", query((p, m) -> undoOrRedo(true)));
 		r.put("edit.redo", query((p, m) -> undoOrRedo(false)));
+		r.putAll(new AgentTools(this).routes());
 		return r;
 	}
 
@@ -280,7 +287,8 @@ class Session {
 			throw new BridgeException("not_a_program", path + " is not a program");
 		}
 		closeProgram(p, monitor);
-		program = (Program) file.getDomainObject(this, true, false, monitor);
+		// Brings back edits from a session that was cut off. They count as unsaved changes.
+		program = (Program) file.getDomainObject(this, true, file.canRecover(), monitor);
 		return programInfo();
 	}
 
@@ -300,16 +308,40 @@ class Session {
 			}
 		}
 		program = null;
+		saveOnExit = false;
 		current.release(this);
 		return JsonNull.INSTANCE;
 	}
 
-	private JsonElement saveProgram(JsonObject p, TaskMonitor monitor) throws Exception {
+	JsonElement saveProgram(JsonObject p, TaskMonitor monitor) throws Exception {
 		Program current = requireProgram();
 		if (current.isChanged()) {
 			current.getDomainFile().save(monitor);
 		}
+		saveOnExit = false;
 		return editState(current);
+	}
+
+	/**
+	 * Puts unsaved changes on disk without a save, which would clear the undo history. They come
+	 * back if this process is killed, and are saved if it is only told to stop.
+	 */
+	void keepChanges(TaskMonitor monitor) throws Exception {
+		Program current = requireProgram();
+		saveOnExit = true;
+		if (!takeSnapshot(current, monitor)) {
+			saveProgram(new JsonObject(), monitor);
+		}
+	}
+
+	/**
+	 * DomainFile.takeRecoverySnapshot() does nothing without Ghidra's own windows, so this goes to
+	 * the database. It refuses during a transaction. Program.lock() is no help here: it adds an
+	 * undo step of its own.
+	 */
+	private static boolean takeSnapshot(Program program, TaskMonitor monitor) throws Exception {
+		return program instanceof ProgramDB database && database.getDBHandle()
+				.takeRecoverySnapshot((DBChangeSet) database.getChanges(), monitor);
 	}
 
 	void dispose() {
@@ -317,7 +349,18 @@ class Session {
 		program = null;
 		if (current != null) {
 			if (current.isChanged()) {
-				ghidra.util.Msg.warn(this, "Front end left with unsaved changes; not saving them");
+				if (saveOnExit) {
+					try {
+						current.getDomainFile().save(TaskMonitor.DUMMY);
+					}
+					catch (Exception e) {
+						ghidra.util.Msg.error(this, "Could not save changes on exit", e);
+					}
+				}
+				else {
+					ghidra.util.Msg.warn(this,
+						"Front end left with unsaved changes; not saving them");
+				}
 			}
 			current.release(this);
 		}
@@ -331,7 +374,7 @@ class Session {
 	// Program
 	//==============================================================================================
 
-	private Program requireProgram() throws BridgeException {
+	Program requireProgram() throws BridgeException {
 		Program current = program;
 		if (current == null) {
 			throw new BridgeException("no_program", "No program is open");
@@ -339,7 +382,7 @@ class Session {
 		return current;
 	}
 
-	private JsonElement programInfo() throws BridgeException {
+	JsonElement programInfo() throws BridgeException {
 		Program current = requireProgram();
 		JsonObject o = new JsonObject();
 		o.addProperty("name", current.getName());
@@ -460,7 +503,7 @@ class Session {
 		return o;
 	}
 
-	private void changed(Program current) {
+	void changed(Program current) {
 		events.accept("program.changed", editState(current));
 	}
 
@@ -545,7 +588,7 @@ class Session {
 		return o;
 	}
 
-	private static void renderUnit(Program program, Address address, JsonObject o) {
+	static void renderUnit(Program program, Address address, JsonObject o) {
 		CodeUnit unit = program.getListing().getCodeUnitAt(address);
 		if (unit == null) {
 			// Analysis can replace a unit between indexing and drawing.
@@ -586,7 +629,7 @@ class Session {
 		return o;
 	}
 
-	private static String hex(Program program, Address address, int length) {
+	static String hex(Program program, Address address, int length) {
 		byte[] buffer = new byte[length];
 		int read;
 		try {
@@ -772,7 +815,7 @@ class Session {
 	}
 
 	/** Reads memory one byte at a time across gaps; unreadable bytes come back as null. */
-	private JsonElement bytes(JsonObject p) throws BridgeException {
+	JsonElement bytes(JsonObject p) throws BridgeException {
 		Program current = requireProgram();
 		Address start = address(current, string(p, "address"));
 		int length = Math.min(MAX_BYTES_PER_REQUEST, p.get("length").getAsInt());
@@ -906,7 +949,7 @@ class Session {
 	// Edits
 	//==============================================================================================
 
-	private Program requireEditable() throws BridgeException {
+	Program requireEditable() throws BridgeException {
 		Program current = requireProgram();
 		if (analyzing) {
 			throw new BridgeException("busy", "Wait for analysis to finish before editing");
@@ -933,19 +976,49 @@ class Session {
 
 	private JsonElement renameSymbol(JsonObject p) throws BridgeException {
 		Program current = requireEditable();
-		Address address = address(current, string(p, "address"));
-		String name = string(p, "name").trim();
-		if (current.getFunctionManager().getFunctionAt(address) != null) {
-			return apply(current, "Rename Function",
-				new SetFunctionNameCmd(address, name, SourceType.USER_DEFINED));
+		Command<Program> command = renameCommand(current,
+			address(current, string(p, "address")), string(p, "name").trim());
+		return apply(current, command.getName(), command);
+	}
+
+	/** Renames the function or label at an address, or adds a label where there is none. */
+	static Command<Program> renameCommand(Program program, Address address, String name) {
+		if (program.getFunctionManager().getFunctionAt(address) != null) {
+			return new SetFunctionNameCmd(address, name, SourceType.USER_DEFINED);
 		}
-		Symbol symbol = current.getSymbolTable().getPrimarySymbol(address);
+		Symbol symbol = program.getSymbolTable().getPrimarySymbol(address);
 		if (symbol == null || symbol.isDynamic()) {
-			return apply(current, "Add Label",
-				new AddLabelCmd(address, name, SourceType.USER_DEFINED));
+			return new AddLabelCmd(address, name, SourceType.USER_DEFINED);
 		}
-		return apply(current, "Rename Label",
-			new RenameLabelCmd(symbol, name, SourceType.USER_DEFINED));
+		return new RenameLabelCmd(symbol, name, SourceType.USER_DEFINED);
+	}
+
+	/** Changes the name or type of a variable, or both. Null keeps what is there. */
+	static void updateVariable(HighSymbol symbol, String name, DataType type) throws Exception {
+		HighFunction high = symbol.getHighFunction();
+		if (symbol.isParameter() && !hasStoredParameters(high)) {
+			// The decompiler worked these parameters out; the database has to know them first.
+			HighFunctionDBUtil.commitParamsToDatabase(high, type != null,
+				HighFunctionDBUtil.ReturnCommitOption.NO_COMMIT,
+				high.getFunction().getSignatureSource());
+		}
+		HighFunctionDBUtil.updateDBVariable(symbol, name, type, SourceType.USER_DEFINED);
+	}
+
+	private static boolean hasStoredParameters(HighFunction high) {
+		Parameter[] stored = high.getFunction().getParameters();
+		LocalSymbolMap symbols = high.getLocalSymbolMap();
+		if (symbols.getNumParams() != stored.length) {
+			return false;
+		}
+		for (int i = 0; i < stored.length; i++) {
+			HighSymbol symbol = symbols.getParamSymbol(i);
+			if (symbol.getCategoryIndex() != i ||
+				symbol.getStorage().compareTo(stored[i].getVariableStorage()) != 0) {
+				return false;
+			}
+		}
+		return true;
 	}
 
 	private JsonElement setComment(JsonObject p) throws BridgeException {
@@ -990,8 +1063,7 @@ class Session {
 		boolean applied = false;
 		int transaction = current.startTransaction("Rename Variable");
 		try {
-			HighFunctionDBUtil.updateDBVariable(target, string(p, "name").trim(), null,
-				SourceType.USER_DEFINED);
+			updateVariable(target, string(p, "name").trim(), null);
 			applied = true;
 		}
 		finally {
@@ -1001,7 +1073,7 @@ class Session {
 		return editState(current);
 	}
 
-	private JsonElement undoOrRedo(boolean undo) throws Exception {
+	JsonElement undoOrRedo(boolean undo) throws Exception {
 		Program current = requireEditable();
 		if (undo ? !current.canUndo() : !current.canRedo()) {
 			throw new BridgeException("nothing", undo ? "Nothing to undo" : "Nothing to redo");
@@ -1020,11 +1092,11 @@ class Session {
 	// Parameters
 	//==============================================================================================
 
-	private static boolean has(JsonObject p, String name) {
+	static boolean has(JsonObject p, String name) {
 		return p.has(name) && !p.get(name).isJsonNull();
 	}
 
-	private static String string(JsonObject p, String name) throws BridgeException {
+	static String string(JsonObject p, String name) throws BridgeException {
 		if (!has(p, name)) {
 			throw new BridgeException("bad_request", "Missing parameter: " + name);
 		}

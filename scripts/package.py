@@ -12,7 +12,7 @@ from pathlib import Path
 
 TOP = Path(__file__).resolve().parents[1]
 WINDOWS = os.name == "nt"
-PROGRAMS = ["rustghidra"]
+PROGRAMS = ["rustghidra", "rustghidra-mcp"]
 
 
 def archive(folder: Path) -> Path:
