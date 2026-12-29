@@ -1,0 +1,19 @@
+x86: int 0x29 does not return.
+
+This is how Windows programs end themselves when something is wrong, such as a damaged stack. Ghidra took it for a call
+that returns, which put the stack pointer off by eight bytes for the rest of the function.
+
+--- a/Ghidra/Processors/x86/data/languages/ia.sinc
++++ b/Ghidra/Processors/x86/data/languages/ia.sinc
+@@ -3697,6 +3697,11 @@
+ :INT1           is vexMode=0 & byte=0xf1                            { tmp:1 = 0x1; intloc:$(SIZE) = swi(tmp); call [intloc]; return [0:1]; }
+ :INT3           is vexMode=0 & byte=0xcc                            { tmp:1 = 0x3; intloc:$(SIZE) = swi(tmp); call [intloc]; return [0:1]; }
+ :INT imm8       is vexMode=0 & byte=0xcd; imm8                      { tmp:1 = imm8; intloc:$(SIZE) = swi(tmp); call [intloc]; }
++# Windows ends the process here (__fastfail). In 16-bit code this is a DOS service that does return.
++:INT imm8       is vexMode=0 & addrsize=1 & byte=0xcd; imm8_val=0x29 & imm8 { tmp:1 = 0x29; intloc:$(SIZE) = swi(tmp); call [intloc]; return [0:1]; }
++@ifdef IA64
++:INT imm8       is vexMode=0 & addrsize=2 & byte=0xcd; imm8_val=0x29 & imm8 { tmp:1 = 0x29; intloc:$(SIZE) = swi(tmp); call [intloc]; return [0:1]; }
++@endif
+ :INTO           is vexMode=0 & byte=0xce & bit64=0
+ {
+   tmp:1 = 0x4;

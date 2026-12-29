@@ -1,7 +1,8 @@
 """Prepares the analysis engine in the "engine" folder.
 
-Downloads the official Ghidra release, checks it, leaves out what the app does not use, adds our
-bridge and makes a small Java runtime. Needs a JDK 25 in JAVA_HOME.
+Downloads the official Ghidra release, checks it, leaves out what the app does not use, builds our
+version of the decompiler, adds our bridge and makes a small Java runtime. Needs a JDK 25 in JAVA_HOME
+and a C++ compiler.
 
     python scripts/engine.py
 """
@@ -17,6 +18,8 @@ import sys
 import urllib.request
 import zipfile
 from pathlib import Path, PurePosixPath
+
+import decompiler
 
 RELEASE = (
     "https://github.com/NationalSecurityAgency/ghidra/releases/download/"
@@ -42,6 +45,7 @@ UNUSED = [
     "Ghidra/Debug",
     "Ghidra/Features/BSim",
     "Ghidra/Features/BSimFeatureVisualizer",
+    "Ghidra/Features/Decompiler/src",
     "Ghidra/Features/GhidraServer",
     "Ghidra/Features/PyGhidra",
     "Ghidra/Features/SystemEmulation",
@@ -112,9 +116,52 @@ def unpack(archive: Path, target: Path) -> None:
                 file.chmod(stat.S_IMODE(mode))
 
 
+def unpack_decompiler(archive: Path) -> None:
+    """Puts the source of the decompiler where scripts/decompiler.py looks for it."""
+    shutil.rmtree(decompiler.ORIGINAL, ignore_errors=True)
+    start = PurePosixPath(decompiler.SOURCE)
+    with zipfile.ZipFile(archive) as release:
+        for entry in release.infolist():
+            path = PurePosixPath(*PurePosixPath(entry.filename).parts[1:])
+            if entry.is_dir() or not path.is_relative_to(start) or ".." in path.parts:
+                continue
+            file = decompiler.ORIGINAL / path.relative_to(start)
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_bytes(release.read(entry))
+
+
 def java_tool(name: str) -> Path:
     home = os.environ.get("JAVA_HOME") or sys.exit("Set JAVA_HOME to a JDK 25")
     return Path(home, "bin", name + (".exe" if WINDOWS else ""))
+
+
+def correct_x86(engine: Path) -> None:
+    """Changes the description of the x86 instructions and compiles it again."""
+    decompiler.apply_patch("windows-fastfail", engine)
+    languages = engine / "Ghidra/Processors/x86/data/languages"
+
+    def compile_one(name: str) -> None:
+        done = subprocess.run(
+            [
+                java_tool("java"),
+                "-Djava.system.class.loader=ghidra.GhidraClassLoader",
+                "-Xmx2g",
+                "-cp", engine / "Ghidra/Framework/Utility/lib/Utility.jar",
+                "ghidra.Ghidra",
+                "ghidra.pcodeCPort.slgh_compile.SleighCompileLauncher",
+                languages / f"{name}.slaspec",
+                languages / f"{name}.sla",
+            ],
+            capture_output=True, text=True, errors="replace",
+        )  # fmt: skip
+        if done.returncode != 0:
+            sys.exit(f"{done.stdout[-3000:]}{done.stderr[-3000:]}\nCould not compile {name}")
+
+    for name in ["x86", "x86-64"]:
+        (languages / f"{name}.sla").unlink()
+        compile_one(name)
+        if not (languages / f"{name}.sla").is_file():
+            sys.exit(f"{name}.sla was not made")
 
 
 def build_bridge(engine: Path) -> None:
@@ -180,6 +227,10 @@ def main() -> None:
     shutil.rmtree(new, ignore_errors=True)
     print("Unpacking the engine", flush=True)
     unpack(archive, new)
+    unpack_decompiler(archive)
+    print("Building the decompiler", flush=True)
+    decompiler.build(new)
+    correct_x86(new)
     print("Building the bridge", flush=True)
     build_bridge(new)
     print("Making the Java runtime", flush=True)

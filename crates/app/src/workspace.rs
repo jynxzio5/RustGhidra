@@ -1,14 +1,19 @@
 //! The main window: menus, toolbar, docked panels, status bar, and the dialogs they lead to.
 
-use std::{cell::Cell, path::PathBuf, rc::Rc};
+use std::{
+    cell::Cell,
+    path::PathBuf,
+    rc::Rc,
+    sync::{Arc, LazyLock},
+};
 
 use engine::{
     AnalysisOption, DataItem, ListingPage, LoadSpec, Patchable, RowKind, Script, TypeAt, TypeSource,
 };
 use gpui::{
-    App, AppContext, ClipboardItem, Context, Entity, FocusHandle, Focusable, InteractiveElement,
-    IntoElement, ParentElement, PathPromptOptions, Render, SharedString,
-    StatefulInteractiveElement, Styled, TaskExt, Window, div, prelude::FluentBuilder, px,
+    App, AppContext, ClipboardItem, Context, Entity, FocusHandle, Focusable, Image, ImageFormat,
+    InteractiveElement, IntoElement, ParentElement, PathPromptOptions, Render, SharedString,
+    StatefulInteractiveElement, Styled, TaskExt, Window, div, img, prelude::FluentBuilder, px,
 };
 use gpui_component::{
     ActiveTheme, Disableable, IconName, Sizable, StyledExt, TitleBar, WindowExt,
@@ -32,6 +37,12 @@ use crate::{
     },
     session::{Direction, Level, Phase, Session, SessionEvent, StartWith},
 };
+
+/// Twice as large as it is shown, for screens with a high resolution.
+static LOGO: LazyLock<Arc<Image>> = LazyLock::new(|| {
+    let file = include_bytes!("../icon/titlebar.png");
+    Arc::new(Image::from_bytes(ImageFormat::Png, file.to_vec()))
+});
 
 pub struct Workspace {
     session: Entity<Session>,
@@ -769,8 +780,10 @@ impl Workspace {
         TitleBar::new().child(
             h_flex()
                 .gap_1()
+                .child(img(LOGO.clone()).size(px(20.)))
                 .child(
                     div()
+                        .pl_1()
                         .pr_3()
                         .text_sm()
                         .font_semibold()

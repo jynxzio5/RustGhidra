@@ -1,0 +1,48 @@
+# Counts the code again after a push to main and draws the picture of the languages in the README.
+#
+# The picture is the only thing in the branch "pictures", in one commit that is replaced each time.
+# That keeps the history of main free of commits by a machine. GitHub does not start other workflows
+# for a push that a workflow makes, so this never causes a build.
+name: Pictures
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - bridge/**
+      - crates/**
+      - decompiler/**
+      - scripts/charts.py
+      - .github/workflows/pictures.yml
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency: pictures
+
+jobs:
+  languages:
+    name: Languages
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+
+      - name: Count the code and draw the picture
+        run: python scripts/charts.py languages "$RUNNER_TEMP/pictures"
+
+      - name: Publish it
+        run: |
+          git switch --orphan pictures
+          cp "$RUNNER_TEMP"/pictures/*.svg .
+          git add -- *.svg
+          git -c user.name='github-actions[bot]' \
+            -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            commit -m "The languages of $GITHUB_SHA"
+          git push --force origin pictures

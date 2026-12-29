@@ -1,0 +1,981 @@
+Large functions: finish them, and quickly.
+
+Most of this only applies from a certain size on, so that ordinary functions keep the result they had.
+What takes long is anything that looks at every call for every variable, or at the whole function after
+every small change. guardselector.cc explains the most important part.
+
+--- a/Ghidra/Features/Decompiler/src/decompile/cpp/action.cc
++++ b/Ghidra/Features/Decompiler/src/decompile/cpp/action.cc
+@@ -558,14 +558,16 @@
+   if (curstart == -1) return 0;	// Already completed
+   for(;;) {
+     res = ActionGroup::apply(data);
+-    if (res != 0) return res;
++    bool early = data.isRestartingEarly();
++    if (res != 0 && !early) return res;
+     if (!data.hasRestartPending()) {
+       curstart = -1;
+       return 0;
+     }
+     if (data.isJumptableRecoveryOn()) // Don't restart within jumptable recovery
+       return 0;
+-    curstart += 1;
++    if (!early)
++      curstart += 1;
+     if (curstart > maxrestarts) {
+       data.warningHeader("Exceeded maximum restarts with more pending");
+       curstart = -1;
+@@ -847,6 +849,8 @@
+     if (res>0) {
+       rl->count_apply += 1;
+       count += res;
++      if (istracking)
++	collectNearby(op,(OpSet *)0);
+       rl->issueWarning(data.getArch()); // Check if we need to issue a warning
+       if (rl->checkActionBreak())
+         return -1;
+@@ -874,16 +878,124 @@
+   return 0;
+ }
+ 
++/// In the last rounds usually only a few things change, but it can take hundreds of them, because every one makes
++/// the next one possible. In a large function it pays to only visit the PcodeOps that are close to a change.
++const int4 ActionPool::large_function = 50000;
++
++const int4 ActionPool::max_nearby = 400;
++
++/// Find all PcodeOps that might be transformed because of the changes in \b changelog, which is cleared.
++/// Those that come after the given op will be visited in this round, unless it visits all PcodeOps anyway.
++/// The others have to wait for the next one.
++/// \param op is the PcodeOp that a Rule was applied to
++/// \param thisround is the set of PcodeOps still to be visited in this round, or null if it is all of them
++void ActionPool::collectNearby(PcodeOp *op,OpSet *thisround)
++
++{
++  vector<PcodeOp *> nearby;
++  changelog.push_back(op);
++  for(int4 i=0;i<changelog.size();++i) {
++    PcodeOp *curop = changelog[i];
++    if (curop->isMark() || curop->isDead()) continue;
++    curop->setMark();
++    nearby.push_back(curop);
++  }
++  changelog.clear();
++  int4 start = 0;
++  for(int4 depth=0;depth<4;++depth) {
++    int4 stop = nearby.size();
++    for(;start<stop && nearby.size()<max_nearby;++start) {
++      PcodeOp *curop = nearby[start];
++      for(int4 i=-1;i<curop->numInput();++i) {
++	Varnode *vn = (i < 0) ? curop->getOut() : curop->getIn(i);
++	if (vn == (Varnode *)0 || vn->isConstant() || vn->isAnnotation()) continue;
++	if (nearby.size() >= max_nearby) break;
++	if (vn->isWritten() && !vn->getDef()->isMark() && !vn->getDef()->isDead()) {
++	  vn->getDef()->setMark();
++	  nearby.push_back(vn->getDef());
++	}
++	list<PcodeOp *>::const_iterator iter = vn->beginDescend();
++	for(int4 num=0;num<16 && iter!=vn->endDescend();++num,++iter) {
++	  if ((*iter)->isMark() || (*iter)->isDead()) continue;
++	  (*iter)->setMark();
++	  nearby.push_back(*iter);
++	}
++      }
++    }
++  }
++  for(int4 i=0;i<nearby.size();++i) {
++    PcodeOp *curop = nearby[i];
++    curop->clearMark();
++    if (op->getSeqNum() < curop->getSeqNum()) {
++      if (thisround != (OpSet *)0)
++	thisround->insert(curop);
++    }
++    else
++      nextround.insert(curop);
++  }
++}
++
++/// This has the same effect as visiting all PcodeOps every time, as nothing happens to the ones that are left out.
++/// To be certain, there always is a complete round afterward.
++/// \param data is the function being transformed
++void ActionPool::processChanges(Funcdata &data)
++
++{
++  OpSet thisround;
++  while(!nextround.empty()) {
++    thisround.swap(nextround);
++    while(!thisround.empty()) {
++      PcodeOp *op = *thisround.begin();
++      thisround.erase(thisround.begin());
++      if (op->isDead()) continue;	// Will be cleaned up by the next complete round
++      uint4 opc = op->code();
++      for(int4 i=0;i<perop[opc].size();) {
++	Rule *rl = perop[opc][i++];
++	if (rl->isDisabled()) continue;
++	rl->count_tests += 1;
++	int4 res = rl->applyOp(op,data);
++	if (res <= 0) continue;
++	rl->count_apply += 1;
++	count += res;
++	collectNearby(op,&thisround);
++	rl->issueWarning(data.getArch());
++	if (op->isDead()) break;
++	if (opc != op->code()) {	// Set of rules to apply to this op has changed
++	  opc = op->code();
++	  i = 0;
++	}
++      }
++    }
++  }
++}
++
+ int4 ActionPool::apply(Funcdata &data)
+ 
+ {
+   if (status != status_mid) {
+     op_state = data.beginOpAll();	// Initialize the derived action
+     rule_index = 0;
+-  }
+-  for(;op_state!=data.endOpAll();)
+-	  if (0!=processOp((*op_state).second,data)) return -1;
+-
++    nextround.clear();
++    changelog.clear();
++    istracking = (data.numOps() >= large_function && (flags & rule_repeatapply) != 0);
++  }
++  if (istracking)
++    Varnode::changelog = &changelog;
++  try {
++    for(;op_state!=data.endOpAll();) {
++      if (0!=processOp((*op_state).second,data)) {
++	Varnode::changelog = (vector<PcodeOp *> *)0;
++	return -1;
++      }
++    }
++    if (istracking)
++      processChanges(data);
++  }
++  catch(...) {
++    Varnode::changelog = (vector<PcodeOp *> *)0;
++    throw;
++  }
++  Varnode::changelog = (vector<PcodeOp *> *)0;
+   return 0;			// Indicate successful completion
+ }
+ 
+--- a/Ghidra/Features/Decompiler/src/decompile/cpp/action.hh
++++ b/Ghidra/Features/Decompiler/src/decompile/cpp/action.hh
+@@ -264,9 +264,21 @@
+   vector<Rule *> perop[CPUI_MAX];			///< Rules associated with each OpCode
+   PcodeOpTree::const_iterator op_state; 		///< Current PcodeOp up for rule application
+   int4 rule_index;					///< Iterator over Rules for one OpCode
++  /// \brief Compare PcodeOps by their place in the sequence that Rules are applied in
++  struct SequenceOrder {
++    bool operator()(const PcodeOp *op1,const PcodeOp *op2) const { return op1->getSeqNum() < op2->getSeqNum(); }	///< Comparison
++  };
++  typedef set<PcodeOp *,SequenceOrder> OpSet;		///< PcodeOps in the sequence that Rules are applied in
++  static const int4 large_function;			///< Number of PcodeOps from which rounds are limited to changes
++  static const int4 max_nearby;				///< Maximum number of PcodeOps to consider for one change
++  vector<PcodeOp *> changelog;				///< PcodeOps whose surroundings were changed by the last Rule
++  OpSet nextround;					///< Earlier PcodeOps that have to be visited again
++  bool istracking;					///< Is \b nextround being kept
+   int4 processOp(PcodeOp *op,Funcdata &data);		///< Apply the next possible Rule to a PcodeOp
+-public:
+-  ActionPool(uint4 f,const string &nm) : Action(f,nm,"") {}	///< Construct providing properties and name
++  void collectNearby(PcodeOp *op,OpSet *thisround);
++  void processChanges(Funcdata &data);			///< Apply Rules where something changed, until nothing does
++public:
++  ActionPool(uint4 f,const string &nm) : Action(f,nm,"") { istracking = false; }	///< Construct providing properties and name
+   virtual ~ActionPool(void);				///< Destructor
+   void addRule(Rule *rl);				///< Add a Rule to the pool
+   virtual void clearBreakPoints(void);
+--- a/Ghidra/Features/Decompiler/src/decompile/cpp/block.cc
++++ b/Ghidra/Features/Decompiler/src/decompile/cpp/block.cc
+@@ -2269,6 +2269,53 @@
+ }
+ #endif
+ 
++/// There is no number left between the neighbors of an op that was just inserted. Renumbering
++/// all ops each time gets very slow for big blocks, so this only spreads out the ops nearby, looking
++/// further away until there is enough room. The more ops are involved, the more room there has to be,
++/// so that it takes a while before the same ops must be moved again.
++/// \param iter points to the inserted op
++void BlockBasic::spreadOrder(list<PcodeOp *>::iterator iter)
++
++{
++  list<PcodeOp *>::iterator first = iter;
++  list<PcodeOp *>::iterator last = iter;	// Points to the first op that is not moved
++  ++last;
++  uint8 count = 1;
++  uint8 gap = 8;
++  for(uint8 limit=16;;limit*=2) {
++    while(count < limit && (first != op.begin() || last != op.end())) {
++      if (first != op.begin()) {
++	--first;
++	count += 1;
++      }
++      if (last != op.end()) {
++	++last;
++	count += 1;
++      }
++    }
++    if (first == op.begin() && last == op.end()) {
++      setOrder();
++      return;
++    }
++    uint8 low = 2;		// This is minimum possible order val
++    if (first != op.begin()) {
++      list<PcodeOp *>::iterator previter = first;
++      --previter;
++      low = (*previter)->getSeqNum().getOrder();
++    }
++    uint8 high = (last == op.end()) ? (uint8)(~((uintm)0)) : (uint8)(*last)->getSeqNum().getOrder();
++    uint8 step = (high > low) ? (high - low) / (count + 1) : 0;
++    if (step >= gap) {
++      for(;first!=last;++first) {
++	low += step;
++	(*first)->setOrder((uintm)low);
++      }
++      return;
++    }
++    gap += gap / 4 + 1;
++  }
++}
++
+ /// The operation is inserted \e before the PcodeOp pointed at by the iterator.
+ /// This method also assigns the ordering index for the PcodeOp, getSeqNum().getOrder()
+ /// \param iter points at the PcodeOp to insert before
+@@ -2296,7 +2343,7 @@
+   else
+     ordafter = (*iter)->getSeqNum().getOrder();
+   if (ordafter-ordbefore<=1)
+-    setOrder();
++    spreadOrder(inst->getBasicIter());
+   else
+     inst->setOrder( ordafter/2 + ordbefore/2 ); // Beware overflow
+ 
+--- a/Ghidra/Features/Decompiler/src/decompile/cpp/block.hh
++++ b/Ghidra/Features/Decompiler/src/decompile/cpp/block.hh
+@@ -485,6 +485,7 @@
+   void setInitialRange(const Address &beg,const Address &end);	///< Set the initial address range of the block
+   void copyRange(const BlockBasic *bb) { cover = bb->cover; }	///< Copy address ranges from another basic block
+   void mergeRange(const BlockBasic *bb) { cover.merge(bb->cover); }	///< Merge address ranges from another basic block
++  void spreadOrder(list<PcodeOp *>::iterator iter);	///< Make room for an inserted op
+   void setOrder(void);					///< Reset the \b SeqNum::order field for all PcodeOp objects in this block
+   void removeOp(PcodeOp *inst);				///< Remove PcodeOp from \b this basic block
+ public:
+--- a/Ghidra/Features/Decompiler/src/decompile/cpp/coreaction.cc
++++ b/Ghidra/Features/Decompiler/src/decompile/cpp/coreaction.cc
+@@ -773,47 +773,39 @@
+   return false;
+ }
+ 
+-/// Find any matching CPUI_MULTIEQUAL that occurs before \b target that has \b in as an input.
+-/// Then test to see if the \b target and the recovered op are functionally equivalent.
+-/// \param bl is the parent block
++/// Some copies may not propagate into a CPUI_MULTIEQUAL. To allow for differences, look at their source.
++/// \param vn is the Varnode to look at
++/// \return the input of the CPUI_COPY, if \b vn is defined by one, or \b vn itself
++Varnode *ActionMultiCse::skipCopy(Varnode *vn)
++
++{
++  if (vn->isWritten() && (vn->getDef()->code() == CPUI_COPY))
++    return vn->getDef()->getIn(0);
++  return vn;
++}
++
++/// Search for the first op that has inputs functionally equivalent to those of the given op.
++/// \param oplist is the list of earlier ops in the block that have one input in common with the given op
+ /// \param target is the given target CPUI_MULTIEQUAL
+-/// \param in is the specific input Varnode
+-PcodeOp *ActionMultiCse::findMatch(BlockBasic *bl,PcodeOp *target,Varnode *in)
+-
+-{
+-  list<PcodeOp *>::iterator iter = bl->beginOp();
+-
+-  for(;;) {
+-    PcodeOp *op = *iter;
+-    ++iter;
+-    if (op == target)		// Caught up with target, nothing else before it
+-      break;
+-    int4 i,numinput;
+-    numinput = op->numInput();
+-    for(i=0;i<numinput;++i) {
+-      Varnode *vn = op->getIn(i);
+-      if (vn->isWritten() && (vn->getDef()->code() == CPUI_COPY))
+-	vn = vn->getDef()->getIn(0);		// Allow for differences in copy propagation
+-      if (vn == in) break;
+-    }
+-    if (i < numinput) {
+-      int4 j;
+-      Varnode *buf1[2];
+-      Varnode *buf2[2];
+-      for(j=0;j<numinput;++j) {
+-	Varnode *in1 = op->getIn(j);
+-	if (in1->isWritten() && (in1->getDef()->code() == CPUI_COPY))
+-	  in1 = in1->getDef()->getIn(0);	// Allow for differences in copy propagation
+-	Varnode *in2 = target->getIn(j);
+-	if (in2->isWritten() && (in2->getDef()->code() == CPUI_COPY))
+-	  in2 = in2->getDef()->getIn(0);
+-	if (in1 == in2) continue;
+-	if (0!=functionalEqualityLevel(in1,in2,buf1,buf2))
+-	  break;
+-      }
+-      if (j==numinput)		// We have found a redundancy
+-	return op;
+-    }
++/// \return the matching op or null
++PcodeOp *ActionMultiCse::findMatch(const vector<PcodeOp *> &oplist,PcodeOp *target)
++
++{
++  for(int4 i=0;i<oplist.size();++i) {
++    PcodeOp *op = oplist[i];
++    int4 numinput = op->numInput();
++    int4 j;
++    Varnode *buf1[2];
++    Varnode *buf2[2];
++    for(j=0;j<numinput;++j) {
++      Varnode *in1 = skipCopy(op->getIn(j));
++      Varnode *in2 = skipCopy(target->getIn(j));
++      if (in1 == in2) continue;
++      if (0!=functionalEqualityLevel(in1,in2,buf1,buf2))
++	break;
++    }
++    if (j==numinput)		// We have found a redundancy
++      return op;
+   }
+   return (PcodeOp *)0;
+ }
+@@ -826,9 +818,9 @@
+ bool ActionMultiCse::processBlock(Funcdata &data,BlockBasic *bl)
+ 
+ {
+-  vector<Varnode *> vnlist;
++  unordered_map<Varnode *,vector<PcodeOp *> > readers;	// All CPUI_MULTIEQUAL ops so far, by their inputs
+   PcodeOp *targetop = (PcodeOp *)0;
+-  PcodeOp *pairop;
++  PcodeOp *pairop = (PcodeOp *)0;
+   list<PcodeOp *>::iterator iter = bl->beginOp();
+   list<PcodeOp *>::iterator enditer = bl->endOp();
+   while(iter != enditer) {
+@@ -837,31 +829,24 @@
+     OpCode opc = op->code();
+     if (opc == CPUI_COPY) continue;
+     if (opc != CPUI_MULTIEQUAL) break;
+-    int4 vnpos = vnlist.size();
+-    int4 i;
+     int4 numinput = op->numInput();
+-    for(i=0;i<numinput;++i) {
+-      Varnode *vn = op->getIn(i);
+-      if (vn->isWritten() && (vn->getDef()->code() == CPUI_COPY))	// Some copies may not propagate into MULTIEQUAL
+-	vn = vn->getDef()->getIn(0);					// Allow for differences in copy propagation
+-      vnlist.push_back(vn);
+-      if (vn->isMark()) {		// If we've seen this varnode before
+-	pairop = findMatch(bl,op,vn);
+-	if (pairop != (PcodeOp *)0)
+-	  break;
+-      }
+-    }
+-    if (i<numinput) {
++    for(int4 i=0;i<numinput;++i) {
++      unordered_map<Varnode *,vector<PcodeOp *> >::const_iterator riter = readers.find(skipCopy(op->getIn(i)));
++      if (riter == readers.end()) continue;
++      pairop = findMatch((*riter).second,op);
++      if (pairop != (PcodeOp *)0)
++	break;
++    }
++    if (pairop != (PcodeOp *)0) {
+       targetop = op;
+       break;
+     }
+-    for(i=vnpos;i<vnlist.size();++i)
+-      vnlist[i]->setMark();		// Mark that we have seen this varnode
+-  }
+-
+-  // Clear out any of the marks we put down
+-  for(int4 i=0;i<vnlist.size();++i)
+-    vnlist[i]->clearMark();
++    for(int4 i=0;i<numinput;++i) {
++      vector<PcodeOp *> &oplist( readers[skipCopy(op->getIn(i))] );
++      if (oplist.empty() || oplist.back() != op)
++	oplist.push_back(op);
++    }
++  }
+ 
+   if (targetop != (PcodeOp *)0) {
+     Varnode *out1 = pairop->getOut();
+@@ -1222,6 +1207,18 @@
+     }
+   }
+   return 0;
++}
++
++const int4 ActionEarlyRestart::min_size = 25000;
++
++int4 ActionEarlyRestart::apply(Funcdata &data)
++
++{
++  if (!data.hasRestartPending() || data.isJumptableRecoveryOn()) return 0;
++  if (data.getHeritagePass() != 1 || data.wasRestartedEarly()) return 0;
++  if (data.numOps() < min_size) return 0;
++  data.setEarlyRestart();
++  return -1;		// Leave all groups, up to ActionRestartGroup
+ }
+ 
+ int4 ActionDeindirect::apply(Funcdata &data)
+@@ -5513,8 +5510,11 @@
+ 
+ {
+   slot += 1;
+-  if (slot < op->numInput())
+-    return;
++  if (slot < op->numInput()) {
++    // Nothing propagates between two inputs of a MULTIEQUAL, and there may be hundreds
++    if (inslot < 0 || op->code() != CPUI_MULTIEQUAL || vn->getTempType()->needsResolution())
++      return;
++  }
+   if (iter != vn->endDescend()) {
+     op = *iter++;
+     if (op->getOut() != (Varnode *)0)
+@@ -6028,6 +6028,7 @@
+       actstackstall->addAction( new ActionDeindirect("deindirect") );
+       actstackstall->addAction( new ActionStackPtrFlow("stackptrflow",stackspace));
+       actmainloop->addAction( actstackstall );
++      actmainloop->addAction( new ActionEarlyRestart("deindirect") );
+       actmainloop->addAction( new ActionRedundBranch("deadcontrolflow") ); // dead code removal
+       actmainloop->addAction( new ActionBlockStructure("blockrecovery"));
+       actmainloop->addAction( new ActionConstantPtr("typerecovery") );
+--- a/Ghidra/Features/Decompiler/src/decompile/cpp/coreaction.hh
++++ b/Ghidra/Features/Decompiler/src/decompile/cpp/coreaction.hh
+@@ -27,6 +27,7 @@
+ #include "ruleaction.hh"
+ #include "blockaction.hh"
+ #include "funcdata.hh"
++#include <unordered_map>
+ 
+ namespace ghidra {
+ 
+@@ -162,7 +163,8 @@
+ /// \brief Perform Common Sub-expression Elimination on CPUI_MULTIEQUAL ops
+ class ActionMultiCse : public Action {
+   static bool preferredOutput(Varnode *out1,Varnode *out2);	///< Which of two outputs is preferred
+-  static PcodeOp *findMatch(BlockBasic *bl,PcodeOp *target,Varnode *in);	///< Find match to CPUI_MULTIEQUAL
++  static Varnode *skipCopy(Varnode *vn);	///< Get the source of a COPY
++  static PcodeOp *findMatch(const vector<PcodeOp *> &oplist,PcodeOp *target);	///< Find match to CPUI_MULTIEQUAL
+   bool processBlock(Funcdata &data,BlockBasic *bl);		///< Search a block for equivalent CPUI_MULTIEQUAL
+ public:
+   ActionMultiCse(const string &g) : Action(0,"multicse",g) {}	///< Constructor
+@@ -209,6 +211,22 @@
+   virtual Action *clone(const ActionGroupList &grouplist) const {
+     if (!grouplist.contains(getGroup())) return (Action *)0;
+     return new ActionDeindirect(getGroup());
++  }
++  virtual int4 apply(Funcdata &data);
++};
++
++/// \brief Restart immediately if calls through pointers were resolved in the first pass
++///
++/// Usually these are imported functions, called several times through a register. The analysis has to be
++/// restarted with their prototypes, but there is no point in finishing it first. This only happens once.
++/// Should a later pass find more of them, there will be a normal restart at the end.
++class ActionEarlyRestart : public Action {
++  static const int4 min_size;	///< Number of PcodeOps from which this saves more time than it takes
++public:
++  ActionEarlyRestart(const string &g) : Action(0,"earlyrestart",g) {}	///< Constructor
++  virtual Action *clone(const ActionGroupList &grouplist) const {
++    if (!grouplist.contains(getGroup())) return (Action *)0;
++    return new ActionEarlyRestart(getGroup());
+   }
+   virtual int4 apply(Funcdata &data);
+ };
+--- a/Ghidra/Features/Decompiler/src/decompile/cpp/cover.hh
++++ b/Ghidra/Features/Decompiler/src/decompile/cpp/cover.hh
+@@ -111,6 +111,7 @@
+   void addRefRecurse(const FlowBlock *bl);	///< Fill-in \b this recursively from the given block
+ public:
+   void clear(void) { cover.clear(); }		///< Clear \b this to an empty Cover
++  int4 size(void) const { return cover.size(); }	///< Get the number of blocks that are touched
+   int4 compareTo(const Cover &op2) const;	///< Give ordering of \b this and another Cover
+   const CoverBlock &getCoverBlock(int4 i) const;	///< Get the CoverBlock corresponding to the i-th block
+   int4 intersect(const Cover &op2) const;	///< Characterize the intersection between \b this and another Cover.
+--- a/Ghidra/Features/Decompiler/src/decompile/cpp/funcdata.cc
++++ b/Ghidra/Features/Decompiler/src/decompile/cpp/funcdata.cc
+@@ -86,7 +86,7 @@
+ {				// Clear everything associated with decompilation (analysis)
+ 
+   flags &= ~(highlevel_on|blocks_generated|processing_started|typerecovery_start|typerecovery_on|
+-      double_precis_on|restart_pending|normalization_on);
++      double_precis_on|restart_pending|restart_early|normalization_on);
+   clean_up_index = 0;
+   high_level_index = 0;
+   cast_phase_index = 0;
+--- a/Ghidra/Features/Decompiler/src/decompile/cpp/funcdata.hh
++++ b/Ghidra/Features/Decompiler/src/decompile/cpp/funcdata.hh
+@@ -66,6 +66,8 @@
+     jumptablerecovery_on = 0x100,	///< Set if \b this Funcdata object is dedicated to jump-table recovery
+     jumptablerecovery_dont = 0x200, 	///< Don't try to recover jump-tables, always truncate
+     restart_pending = 0x400,	///< Analysis must be restarted (because of new override info)
++    restart_early = 0x100000,	///< The pending restart does not have to wait for the current analysis
++    restarted_early = 0x200000,	///< There has been a restart that did not wait (kept until the function is deleted)
+     unimplemented_present = 0x800,	///< Set if function contains unimplemented instructions
+     baddata_present = 0x1000,	///< Set if function flowed into bad data
+     double_precis_on = 0x2000,	///< Set if we are performing double precision recovery
+@@ -218,6 +220,9 @@
+   /// \brief Does \b this function need to restart its analysis
+   ///
+   /// \return \b true if analysis should be restarted
++  void setEarlyRestart(void) { flags |= restart_early | restarted_early; }
++  bool isRestartingEarly(void) const { return ((flags&restart_early)!=0); }	///< Should the restart happen immediately
++  bool wasRestartedEarly(void) const { return ((flags&restarted_early)!=0); }	///< Has there been a restart after the first pass
+   bool hasRestartPending(void) const { return ((flags&restart_pending)!=0); }
+ 
+   /// \brief Does \b this function have instructions marked as \e unimplemented
+@@ -458,6 +463,7 @@
+   PcodeOp *newIndirectCreation(PcodeOp *indeffect,const Address &addr,int4 sz,bool possibleout);
+   void markIndirectCreation(PcodeOp *indop,bool possibleOutput);	///< Convert CPUI_INDIRECT into an \e indirect \e creation
+   void markReturnCopy(PcodeOp *op) { op->flags |= PcodeOp::return_copy; }	///< Mark COPY as returning a global value
++  int4 numOps(void) const { return obank.size(); }		///< Get the number of PcodeOps, including dead ones
+   PcodeOp *findOp(const SeqNum &sq) { return obank.findOp(sq); }	///< Find PcodeOp with given sequence number
+   void opInsertBefore(PcodeOp *op,PcodeOp *follow);		///< Insert given PcodeOp before a specific op
+   void opInsertAfter(PcodeOp *op,PcodeOp *prev);		///< Insert given PcodeOp after a specific op
+--- a/Ghidra/Features/Decompiler/src/decompile/cpp/heritage.cc
++++ b/Ghidra/Features/Decompiler/src/decompile/cpp/heritage.cc
+@@ -216,7 +216,7 @@
+ /// Instantiate the heritage manager for a particular function.
+ /// \param data is the function
+ Heritage::Heritage(Funcdata *data)
+-
++  : selector(data)
+ {
+   fd = data;
+   pass = 0;
+@@ -1190,12 +1190,21 @@
+     fl = 0;
+     // Query for generic properties of address (use empty usepoint)
+     fd->getScopeLocal()->queryProperties(addr,size,Address(),fl);
++    selector.startRange(addr,size,true);
+     guardCalls(fl,addr,size,write);
+     guardReturns(fl,addr,size,write);
+     if (addr.highPtrPossible(size)) {
+       guardStores(addr,size,write);
+       guardLoads(fl,addr,size,write);
+     }
++    if (selector.isSelecting())
++      guardSelected(fl,addr,size,write);
++  }
++  else if (selector.isRevisit(addr,size)) {
++    fl = 0;
++    fd->getScopeLocal()->queryProperties(addr,size,Address(),fl);
++    if (selector.startRange(addr,size,false))
++      guardLeftOut(fl,addr,size,write);
+   }
+ }
+ 
+@@ -1509,7 +1518,9 @@
+ 	guardCallOverlappingInput(fc, addr, transAddr, size);
+     }
+     // We do not guard the call if the effect is "unaffected" or "reload"
+-    if ((effecttype == EffectRecord::unknown_effect)||(effecttype == EffectRecord::return_address)) {
++    if (effecttype == EffectRecord::unknown_effect && selector.isSelecting())
++      selector.addCandidate(fc->getOp());
++    else if ((effecttype == EffectRecord::unknown_effect)||(effecttype == EffectRecord::return_address)) {
+       indop = fd->newIndirectOp(fc->getOp(),addr,size,0);
+       indop->getIn(0)->setActiveHeritage();
+       indop->getOut()->setActiveHeritage();
+@@ -1551,12 +1562,68 @@
+     AddrSpace *storeSpace = op->getIn(0)->getSpaceFromConst();
+     if ((container == storeSpace && op->usesSpacebasePtr()) ||
+ 	(spc == storeSpace)) {
++      if (selector.isSelecting()) {
++	selector.addCandidate(op);
++	continue;
++      }
+       indop = fd->newIndirectOp(op,addr,size,PcodeOp::indirect_store);
+       indop->getIn(0)->setActiveHeritage();
+       indop->getOut()->setActiveHeritage();
+       write.push_back(indop->getOut());
+     }
+   }
++}
++
++/// \brief Guard those calls and STOREs that can have an influence on the given address range
++///
++/// This finishes the work of guardCalls() and guardStores(), if these have only collected candidates.
++/// All other reads and writes in the range must have been created already.
++/// \param fl are any boolean properties associated with the address range
++/// \param addr is the first address of the given range
++/// \param size is the number of bytes in the range
++/// \param write is the list of written Varnodes in the range (may be updated)
++void Heritage::guardSelected(uint4 fl,const Address &addr,int4 size,vector<Varnode *> &write)
++
++{
++  vector<PcodeOp *> ops;
++  calcMultiequals(write);	// Without the calls and STOREs, this is where different values meet
++  selector.select(addr,size,write,merge,ops);
++  for(int4 i=0;i<ops.size();++i) {
++    bool isStore = (ops[i]->code() == CPUI_STORE);
++    PcodeOp *indop = fd->newIndirectOp(ops[i],addr,size,isStore ? PcodeOp::indirect_store : 0);
++    indop->getIn(0)->setActiveHeritage();
++    indop->getOut()->setActiveHeritage();
++    write.push_back(indop->getOut());
++    if (!isStore && (fl&Varnode::addrtied)!=0)
++      indop->getOut()->setAddrForce();
++  }
++}
++
++/// \brief Guard calls and STOREs that were left out in an earlier pass, but matter for new reads
++///
++/// \param fl are any boolean properties associated with the address range
++/// \param addr is the first address of the given range
++/// \param size is the number of bytes in the range
++/// \param write is the list of written Varnodes in the range (may be updated)
++void Heritage::guardLeftOut(uint4 fl,const Address &addr,int4 size,vector<Varnode *> &write)
++
++{
++  vector<PcodeOp *> ops;
++  AddrSpace *spc = addr.getSpace();
++  selector.addLeftOut(addr,ops);
++  for(int4 i=0;i<ops.size();++i) {
++    PcodeOp *op = ops[i];
++    if (op->code() != CPUI_STORE) {
++      FuncCallSpecs *fc = fd->getCallSpecs(op);
++      if (fc == (FuncCallSpecs *)0) continue;
++      uintb off = addr.getOffset();
++      if (fc->getSpacebaseOffset() != FuncCallSpecs::offset_unknown)
++	off = spc->wrapOffset(off - fc->getSpacebaseOffset());
++      if (fc->hasEffect(Address(spc,off),size) != EffectRecord::unknown_effect) continue;
++    }
++    selector.addCandidate(op);
++  }
++  guardSelected(fl,addr,size,write);
+ }
+ 
+ /// \brief Guard LOAD ops in preparation for the renaming algorithm
+@@ -2606,6 +2673,7 @@
+   vector<Varnode *> inputvars;
+   vector<Varnode *> removevars;
+ 
++  selector.startPass(disjoint);
+   for(iter=disjoint.begin();iter!=disjoint.end();++iter) { 
+     int4 max = collect(*iter,readvars,writevars,inputvars,removevars); // Collect reads/writes
+     if ((*iter).size > 4 && max < (*iter).size) {
+@@ -2631,6 +2699,7 @@
+     calcMultiequals(writevars); // Calculate where MULTIEQUALs go
+     for(int4 i=0;i<merge.size();++i) {
+       BlockBasic *bl = (BlockBasic *) merge[i];
++      if (!selector.needsMultiequal(bl)) continue;
+       PcodeOp *multiop = fd->newOp(bl->sizeIn(),bl->getStart());
+       Varnode *vnout = fd->newVarnodeOut(size,memrange.addr,multiop);
+       vnout->setActiveHeritage();
+@@ -2641,6 +2710,7 @@
+       }
+       fd->opInsertBegin(multiop,bl);	// Insert at beginning of block
+     }
++    selector.endRange();
+   }
+   merge.clear();
+ }
+@@ -2864,6 +2934,7 @@
+   depth.clear();
+   merge.clear();
+   clearInfoList();
++  selector.clear();
+   loadGuard.clear();
+   storeGuard.clear();
+   maxdepth = -1;
+--- a/Ghidra/Features/Decompiler/src/decompile/cpp/heritage.hh
++++ b/Ghidra/Features/Decompiler/src/decompile/cpp/heritage.hh
+@@ -20,7 +20,7 @@
+ #ifndef __HERITAGE_HH__
+ #define __HERITAGE_HH__
+ 
+-#include "block.hh"
++#include "guardselector.hh"
+ 
+ namespace ghidra {
+ 
+@@ -245,6 +245,7 @@
+   int4 maxdepth;		///< Maximum depth of the dominator tree
+   int4 pass;			///< Current pass being executed
+ 
++  GuardSelector selector;	///< Decides which INDIRECTs large functions need
+   PriorityQueue pq;		///< Priority queue for phi-node placement
+   vector<FlowBlock *> merge;	///< Calculate merge points (blocks containing phi-nodes)
+   vector<HeritageInfo> infolist; ///< Heritage status for individual address spaces
+@@ -295,6 +296,8 @@
+ 			   int4 outputCharacter,vector<Varnode *> &write);
+   void guardOutputOverlapStack(PcodeOp *callOp,const Address &addr,int4 size,const Address &retAddr,int4 retSize,vector<Varnode *> &write);
+   void guardCalls(uint4 fl,const Address &addr,int4 size,vector<Varnode *> &write);
++  void guardSelected(uint4 fl,const Address &addr,int4 size,vector<Varnode *> &write);
++  void guardLeftOut(uint4 fl,const Address &addr,int4 size,vector<Varnode *> &write);
+   void guardStores(const Address &addr,int4 size,vector<Varnode *> &write);
+   void guardLoads(uint4 fl,const Address &addr,int4 size,vector<Varnode *> &write);
+   void guardReturnsOverlapping(const Address &addr,int4 size);
+--- a/Ghidra/Features/Decompiler/src/decompile/cpp/merge.cc
++++ b/Ghidra/Features/Decompiler/src/decompile/cpp/merge.cc
+@@ -479,6 +479,62 @@
+   }
+ }
+ 
++/// \brief Check if one Varnode may be written while the value of another one is still needed
++///
++/// This makes the same tests as eliminateIntersect(), but for all reads of the Varnode together.
++/// \param vn is the Varnode that is read
++/// \param vn2 is the Varnode that is written
++/// \return \b false if there is certainly no intersection
++bool Merge::mayIntersect(Varnode *vn,Varnode *vn2)
++
++{
++  if (vn2 == vn) return false;
++  int4 boundtype = vn->getCover()->containVarnodeDef(vn2);
++  if (boundtype == 0) return false;
++  int4 overlaptype = vn->characterizeOverlap(*vn2);
++  if (overlaptype == 0) return false;
++  int4 off = (int4)(vn->getOffset() - vn2->getOffset());
++  if (overlaptype == 1 && vn->partialCopyShadow(vn2,off)) return false;
++  if (boundtype == 3) {
++    if (!vn2->isAddrForce() || !vn2->isWritten()) return false;
++    PcodeOp *indop = vn2->getDef();
++    if (indop->code() != CPUI_INDIRECT) return false;
++    if (overlaptype != 1)
++      return !vn->copyShadow(indop->getIn(0));
++    return !vn->partialCopyShadow(indop->getIn(0),off);
++  }
++  return true;
++}
++
++/// \brief Check if there may be anything to do for eliminateIntersect()
++///
++/// Looking at every read by itself takes long for a value that is read in many places, or a long way
++/// from where it was written. Usually there is no intersection at all, which is quick to find out.
++/// \param vn is the given Varnode
++/// \param blocksort is the list of other Varnodes sorted by their defining basic block
++/// \return \b false if there is certainly no intersection
++bool Merge::mayIntersect(Varnode *vn,const vector<BlockVarnode> &blocksort)
++
++{
++  if (vn->hasNoDescend()) return false;
++  const Cover *cover = vn->getCover();
++  if (cover == (const Cover *)0) return true;
++  if (blocksort.size() <= cover->size()) {
++    for(int4 i=0;i<blocksort.size();++i)
++      if (mayIntersect(vn,blocksort[i].getVarnode())) return true;
++    return false;
++  }
++  map<int4,CoverBlock>::const_iterator iter,enditer;
++  enditer = cover->end();
++  for(iter=cover->begin();iter!=enditer;++iter) {
++    int4 slot = BlockVarnode::findFront((*iter).first,blocksort);
++    if (slot == -1) continue;
++    for(;slot<blocksort.size() && blocksort[slot].getIndex() == (*iter).first;++slot)
++      if (mayIntersect(vn,blocksort[slot].getVarnode())) return true;
++  }
++  return false;
++}
++
+ /// \brief Eliminate intersections of given Varnode with other Varnodes in a list
+ ///
+ /// Both the given Varnode and those in the list are assumed to be at the same storage address.
+@@ -497,6 +553,7 @@
+   int4 overlaptype;
+   bool insertop;
+ 
++  if (!mayIntersect(vn,blocksort)) return;
+   for(oiter=vn->beginDescend();oiter!=vn->endDescend();++oiter) {
+     insertop = false;
+     Cover single;
+--- a/Ghidra/Features/Decompiler/src/decompile/cpp/merge.hh
++++ b/Ghidra/Features/Decompiler/src/decompile/cpp/merge.hh
+@@ -100,6 +100,8 @@
+   PcodeOp *allocateCopyTrim(Varnode *inVn,const Address &addr,PcodeOp *trimOp);
+   void snipReads(Varnode *vn,list<PcodeOp *> &markedop);
+   bool snipOutputInterference(PcodeOp *indop);
++  static bool mayIntersect(Varnode *vn,Varnode *vn2);
++  static bool mayIntersect(Varnode *vn,const vector<BlockVarnode> &blocksort);
+   void eliminateIntersect(Varnode *vn,const vector<BlockVarnode> &blocksort);
+   void unifyAddress(VarnodeLocSet::const_iterator startiter,VarnodeLocSet::const_iterator enditer);
+   void trimOpOutput(PcodeOp *op);
+--- a/Ghidra/Features/Decompiler/src/decompile/cpp/op.hh
++++ b/Ghidra/Features/Decompiler/src/decompile/cpp/op.hh
+@@ -323,6 +323,7 @@
+   void moveSequenceDead(PcodeOp *firstop,PcodeOp *lastop,PcodeOp *prev);
+   void markIncidentalCopy(PcodeOp *firstop,PcodeOp *lastop);	///< Mark any COPY ops in the given range as \e incidental
+   bool empty(void) const { return optree.empty(); }	///< Return \b true if there are no PcodeOps in \b this container
++  int4 size(void) const { return optree.size(); }	///< Get the number of PcodeOps, including dead ones
+   PcodeOp *target(const Address &addr) const;		///< Find the first executing PcodeOp for a target address
+   PcodeOp *findOp(const SeqNum &num) const;		///< Find a PcodeOp by sequence number
+   PcodeOp *findLastOp(const Address &addr) const;	///< Find the last PcodeOp in sequence for the given address
+--- a/Ghidra/Features/Decompiler/src/decompile/cpp/ruleaction.cc
++++ b/Ghidra/Features/Decompiler/src/decompile/cpp/ruleaction.cc
+@@ -22,25 +22,52 @@
+ 
+ /// \class RuleEarlyRemoval
+ /// \brief Get rid of unused PcodeOp objects where we can guarantee the output is unused
+-int4 RuleEarlyRemoval::applyOp(PcodeOp *op,Funcdata &data)
++bool RuleEarlyRemoval::isUnused(PcodeOp *op,Funcdata &data)
+ 
+ {
+   Varnode *vn;
+ 
+-  if (op->isCall()) return 0;	// Functions automatically consumed
+-  if (op->isIndirectSource()) return 0;
++  if (op->isCall()) return false;	// Functions automatically consumed
++  if (op->isIndirectSource()) return false;
+   vn = op->getOut();
+-  if (vn == (Varnode *)0) return 0;
+-  //  if (vn->isPersist()) return 0;
+-  if (!vn->hasNoDescend()) return 0;
+-  if (vn->isAutoLive()) return 0;
++  if (vn == (Varnode *)0) return false;
++  //  if (vn->isPersist()) return false;
++  if (!vn->hasNoDescend()) return false;
++  if (vn->isAutoLive()) return false;
+   AddrSpace *spc = vn->getSpace();
+   if (spc->doesDeadcode())
+     if (!data.deadRemovalAllowedSeen(spc))
+-      return 0;
+-
+-  data.opDestroy(op);		// Get rid of unused op
+-  return 1;
++      return false;
++  return true;
++}
++
++/// Once an op is gone, the ops that it read from may not be needed anymore either. Most of them have already been
++/// visited, so with a long chain of these, all rules would be tried on all ops again, for each op in the chain.
++/// This makes no difference in a small function, but takes most of the time in a large one.
++const int4 RuleEarlyRemoval::large_function = 50000;
++
++int4 RuleEarlyRemoval::applyOp(PcodeOp *op,Funcdata &data)
++
++{
++  if (!isUnused(op,data)) return 0;
++  if (data.numOps() < large_function) {
++    data.opDestroy(op);		// Get rid of unused op
++    return 1;
++  }
++  int4 res = 0;
++  vector<PcodeOp *> work(1,op);
++  while(!work.empty()) {
++    op = work.back();
++    work.pop_back();
++    if (op->isDead() || !isUnused(op,data)) continue;
++    for(int4 i=0;i<op->numInput();++i) {
++      if (op->getIn(i)->isWritten())
++	work.push_back(op->getIn(i)->getDef());
++    }
++    data.opDestroy(op);
++    res += 1;
++  }
++  return res;
+ }
+ 
+ // void RuleAddrForceRelease::getOpList(vector<uint4> &oplist) const
+@@ -3202,6 +3229,19 @@
+ 
+   for(int4 i=0;i<op->numInput();++i)	// Everything must be heritaged before collapse
+     if (!op->getIn(i)->isHeritageKnown()) return 0;
++
++  // In most cases there simply are two different branches, which is found more quickly without any lists
++  defcopyr = (Varnode *)0;
++  for(int4 i=0;i<op->numInput();++i) {
++    copyr = op->getIn(i);
++    if (copyr->isWritten() && copyr->getDef()->code()==CPUI_MULTIEQUAL) continue;
++    if (defcopyr == (Varnode *)0)
++      defcopyr = copyr;
++    else if (defcopyr != copyr) {
++      if (!functionalEquality(defcopyr,copyr)) return 0;
++      break;
++    }
++  }
+ 
+   func_eq = false;		// Start assuming absolute equality of branches
+   nofunc = false;		// Functional equalities are initially allowed
+--- a/Ghidra/Features/Decompiler/src/decompile/cpp/ruleaction.hh
++++ b/Ghidra/Features/Decompiler/src/decompile/cpp/ruleaction.hh
+@@ -83,6 +83,8 @@
+ };
+ 
+ class RuleEarlyRemoval : public Rule {
++  static const int4 large_function;	///< Number of ops from which a chain is removed at once
++  static bool isUnused(PcodeOp *op,Funcdata &data);	///< Can the given op be removed
+ public:
+   RuleEarlyRemoval(const string &g) : Rule(g, 0, "earlyremoval") {}	///< Constructor
+   virtual Rule *clone(const ActionGroupList &grouplist) const {
+--- a/Ghidra/Features/Decompiler/src/decompile/cpp/varnode.cc
++++ b/Ghidra/Features/Decompiler/src/decompile/cpp/varnode.cc
+@@ -311,6 +311,21 @@
+   s << endl;
+ }
+ 
++vector<PcodeOp *> *Varnode::changelog = (vector<PcodeOp *> *)0;
++
++/// Besides the given op, a change matters to the op that defines \b this, and, where only a few
++/// ops read \b this, to the others. Some transforms are only possible for the last one that is left.
++/// \param op is the op that was linked to \b this, or no longer is
++void Varnode::logChange(PcodeOp *op) const
++
++{
++  changelog->push_back(op);
++  if (def != (PcodeOp *)0)
++    changelog->push_back(def);
++  if (descend.size() <= 4)
++    changelog->insert(changelog->end(),descend.begin(),descend.end());
++}
++
+ /// Erase the operation from our descendant list and set the cover dirty flag
+ /// \param op is the PcodeOp to remove
+ void Varnode::eraseDescend(PcodeOp *op)
+@@ -323,6 +338,8 @@
+     iter++;
+   descend.erase(iter);		// Remove it from list
+   setFlags(Varnode::coverdirty);
++  if (changelog != (vector<PcodeOp *> *)0)
++    logChange(op);
+ }
+ 
+ /// Put a new operator in the descendant list and set the cover dirty flag
+@@ -337,6 +354,8 @@
+   }
+   descend.push_back(op);
+   setFlags(Varnode::coverdirty);
++  if (changelog != (vector<PcodeOp *> *)0)
++    logChange(op);
+ }
+ 
+ /// Completely clear the descendant list
+@@ -425,6 +444,8 @@
+   }
+   else
+     setFlags(Varnode::coverdirty|Varnode::written);
++  if (changelog != (vector<PcodeOp *> *)0 && op != (PcodeOp *)0)
++    logChange(op);
+ }
+ 
+ /// The given Symbol's data-type and flags are inherited by \b this Varnode.
+--- a/Ghidra/Features/Decompiler/src/decompile/cpp/varnode.hh
++++ b/Ghidra/Features/Decompiler/src/decompile/cpp/varnode.hh
+@@ -148,6 +148,7 @@
+   VarnodeLocSet::iterator lociter;	///< Iterator into VarnodeBank sorted by location
+   VarnodeDefSet::iterator defiter;	///< Iterator into VarnodeBank sorted by definition
+   list<PcodeOp *> descend;		///< List of every op using this varnode as input
++  static vector<PcodeOp *> *changelog;	///< If not null, receives the PcodeOps whose surroundings change
+   mutable Cover *cover;		///< Addresses covered by the def->use of this Varnode
+   mutable union {
+     Datatype *dataType;		///< Temporary data-type associated with \b this for use in type propagate algorithm
+@@ -159,6 +160,7 @@
+   friend class Merge;
+   friend class Funcdata;
+   friend class CloneBlockOps;
++  friend class ActionPool;
+   void updateCover(void) const;	///< Internal function for update coverage information
+   void calcCover(void) const;	///< Turn on the Cover object for this Varnode
+   void clearCover(void) const; ///< Turn off any coverage information
+@@ -175,6 +177,7 @@
+   void addDescend(PcodeOp *op);	///< Add a descendant (reading) PcodeOp to this Varnode's list
+   void eraseDescend(PcodeOp *op); ///< Erase a descendant (reading) PcodeOp from this Varnode's list
+   void destroyDescend(void);	///< Clear all descendant (reading) PcodeOps
++  void logChange(PcodeOp *op) const;	///< Record that the links of \b this have changed
+   void replaceInHigh(Varnode *replacevn);	///< Swap the given Varnode into the HighVariable for \b this
+ public:
+   // only to be used by HighVariable

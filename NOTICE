@@ -3,9 +3,12 @@ Copyright 2026 the rustGhidra authors
 
 Licensed under the Apache License, Version 2.0 (see LICENSE).
 
-The downloadable packages contain a trimmed copy of the Ghidra 12.2 analysis engine, unmodified apart
-from the parts left out and the added bridge module. The packages also contain a Java runtime built from
-OpenJDK, under the GPL version 2 with the Classpath Exception; its licences are in engine/jre/legal.
+The downloadable packages contain a trimmed copy of the Ghidra 12.2 analysis
+engine. Apart from the parts left out and the added bridge module, it differs
+from the original in the decompiler and in the description of the x86
+processors. All of these changes are in the folder "decompiler" of the source
+code. The packages also contain a Java runtime built from OpenJDK, under the GPL
+version 2 with the Classpath Exception; its licences are in engine/jre/legal.
 
 The notice that comes with Ghidra follows.
 

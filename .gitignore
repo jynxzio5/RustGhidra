@@ -3,3 +3,4 @@
 /engine.new/
 /.cache/
 /dist/
+__pycache__/

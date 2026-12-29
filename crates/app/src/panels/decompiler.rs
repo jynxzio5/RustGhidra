@@ -23,7 +23,7 @@ use crate::{
 };
 
 /// How long a function may take before the panel asks whether to go on, in seconds.
-const PATIENCE: u32 = 60;
+const PATIENCE: u32 = 600;
 const MOST_PATIENCE: u32 = 3600;
 /// Code that is about to be replaced stays this long, so that quick changes do not flicker.
 const KEEP_OLD: Duration = Duration::from_millis(700);

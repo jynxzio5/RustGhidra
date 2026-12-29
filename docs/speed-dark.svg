@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 830 358" width="830" height="358" role="img" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif">
+<title>Seconds that Ghidra 12.2 and rustGhidra take for the same work</title>
+<text x="0" y="16" font-size="15" font-weight="600" text-anchor="start" fill="#f0f6fc">Seconds, shorter is better</text>
+<rect x="614" y="6" width="11" height="11" rx="2" fill="#656c76"/>
+<text x="631" y="16" font-size="12" font-weight="400" text-anchor="start" fill="#f0f6fc">Ghidra 12.2</text>
+<rect x="726" y="6" width="11" height="11" rx="2" fill="#e76624"/>
+<text x="743" y="16" font-size="12" font-weight="400" text-anchor="start" fill="#f0f6fc">rustGhidra</text>
+<text x="0" y="56" font-size="12" font-weight="600" text-anchor="start" fill="#9198a1">The whole program</text>
+<line x1="0" x2="830" y1="64" y2="64" stroke="#3d444d"/>
+<text x="0" y="93" font-size="13" font-weight="400" text-anchor="start" fill="#f0f6fc">Import</text>
+<path d="M250 76h21.8133a4 4 0 0 1 4 4v4a4 4 0 0 1 -4 4h-21.8133z" fill="#656c76"/>
+<text x="283.813" y="86" font-size="12" font-weight="400" text-anchor="start" fill="#f0f6fc">17.6 s</text>
+<path d="M250 90h4.8a4 4 0 0 1 4 4v4a4 4 0 0 1 -4 4h-4.8z" fill="#e76624"/>
+<text x="266.8" y="100" font-size="12" font-weight="400" text-anchor="start" fill="#f0f6fc">6.0 s</text>
+<text x="0" y="133" font-size="13" font-weight="400" text-anchor="start" fill="#f0f6fc">Analysis</text>
+<path d="M250 116h188.72a4 4 0 0 1 4 4v4a4 4 0 0 1 -4 4h-188.72z" fill="#656c76"/>
+<text x="450.72" y="126" font-size="12" font-weight="400" text-anchor="start" fill="#f0f6fc">131 s</text>
+<path d="M250 130h114.507a4 4 0 0 1 4 4v4a4 4 0 0 1 -4 4h-114.507z" fill="#e76624"/>
+<text x="376.507" y="140" font-size="12" font-weight="400" text-anchor="start" fill="#f0f6fc">81 s</text>
+<text x="0" y="173" font-size="13" font-weight="400" text-anchor="start" fill="#f0f6fc">Decompiling all 4,817 functions</text>
+<path d="M250 156h62.2933a4 4 0 0 1 4 4v4a4 4 0 0 1 -4 4h-62.2933z" fill="#656c76"/>
+<text x="324.293" y="166" font-size="12" font-weight="400" text-anchor="start" fill="#f0f6fc">45 s, but 6 have no code</text>
+<path d="M250 170h70.9467a4 4 0 0 1 4 4v4a4 4 0 0 1 -4 4h-70.9467z" fill="#e76624"/>
+<text x="332.947" y="180" font-size="12" font-weight="400" text-anchor="start" fill="#f0f6fc">51 s</text>
+<text x="0" y="218" font-size="12" font-weight="600" text-anchor="start" fill="#9198a1">Decompiling a single large function</text>
+<line x1="0" x2="830" y1="226" y2="226" stroke="#3d444d"/>
+<text x="0" y="255" font-size="13" font-weight="400" text-anchor="start" fill="#f0f6fc">15 KB</text>
+<path d="M250 238h6.85333a4 4 0 0 1 4 4v4a4 4 0 0 1 -4 4h-6.85333z" fill="#656c76"/>
+<text x="268.853" y="248" font-size="12" font-weight="400" text-anchor="start" fill="#f0f6fc">7.4 s</text>
+<path d="M250 252h1.90667a1.90667 1.90667 0 0 1 1.90667 1.90667v8.18667a1.90667 1.90667 0 0 1 -1.90667 1.90667h-1.90667z" fill="#e76624"/>
+<text x="261.813" y="262" font-size="12" font-weight="400" text-anchor="start" fill="#f0f6fc">2.6 s</text>
+<text x="0" y="295" font-size="13" font-weight="400" text-anchor="start" fill="#f0f6fc">67 KB</text>
+<path d="M250 278h233.6a4 4 0 0 1 4 4v4a4 4 0 0 1 -4 4h-233.6z" fill="#656c76"/>
+<text x="495.6" y="288" font-size="12" font-weight="400" text-anchor="start" fill="#f0f6fc">fails after 162 s</text>
+<path d="M250 292h3.22667a3.22667 3.22667 0 0 1 3.22667 3.22667v5.54667a3.22667 3.22667 0 0 1 -3.22667 3.22667h-3.22667z" fill="#e76624"/>
+<text x="264.453" y="302" font-size="12" font-weight="400" text-anchor="start" fill="#f0f6fc">4.4 s</text>
+<text x="0" y="335" font-size="13" font-weight="400" text-anchor="start" fill="#f0f6fc">74 KB</text>
+<path d="M250 318h436a4 4 0 0 1 4 4v4a4 4 0 0 1 -4 4h-436z" fill="#656c76"/>
+<text x="698" y="328" font-size="12" font-weight="400" text-anchor="start" fill="#f0f6fc">not done after 300 s</text>
+<path d="M250 332h19.6133a4 4 0 0 1 4 4v4a4 4 0 0 1 -4 4h-19.6133z" fill="#e76624"/>
+<text x="281.613" y="342" font-size="12" font-weight="400" text-anchor="start" fill="#f0f6fc">16.1 s</text>
+</svg>

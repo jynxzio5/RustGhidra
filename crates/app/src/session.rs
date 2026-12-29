@@ -426,7 +426,6 @@ impl Session {
         );
     }
 
-    /// Writes a copy of the program file with the patches in it.
     /// Writes one data item, such as a resource, to a file.
     pub fn save_data(&mut self, data: DataItem, file: PathBuf, cx: &mut Context_) {
         // The system's own dialog has asked about replacing a file.
@@ -449,6 +448,7 @@ impl Session {
         );
     }
 
+    /// Writes a copy of the program file with the patches in it.
     pub fn save_patched(&mut self, file: PathBuf, cx: &mut Context_) {
         // The system's own dialog has asked about replacing a file.
         let params = json!({ "file": file, "replace": true });

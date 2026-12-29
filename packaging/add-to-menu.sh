@@ -3,8 +3,9 @@
 set -e
 folder=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 data=${XDG_DATA_HOME:-$HOME/.local/share}
-mkdir -p "$data/applications" "$data/icons/hicolor/scalable/apps"
-cp "$folder/icon.svg" "$data/icons/hicolor/scalable/apps/rustghidra.svg"
+mkdir -p "$data/applications" "$data/icons/hicolor/256x256/apps"
+cp "$folder/icon.png" "$data/icons/hicolor/256x256/apps/rustghidra.png"
+rm -f "$data/icons/hicolor/scalable/apps/rustghidra.svg" # the icon of versions up to 0.1.5
 # In a quoted Exec line these characters need a backslash, and backslashes are read twice.
 program=$(printf '%s' "$folder/rustghidra" | sed 's/\\/\\\\\\\\/g; s/["`$]/\\\\&/g; s/%/%%/g')
 cat > "$data/applications/rustghidra.desktop" <<END

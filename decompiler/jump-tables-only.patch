@@ -1,0 +1,286 @@
+Only find the jump tables when nothing else is wanted.
+
+The analysis of a program asks for the jump tables of every function that has a computed jump. They are known once the
+control flow is, but the original finishes the whole function first and then throws the rest away.
+
+--- a/Ghidra/Features/Decompiler/src/decompile/cpp/architecture.cc
++++ b/Ghidra/Features/Decompiler/src/decompile/cpp/architecture.cc
+@@ -1422,6 +1422,7 @@
+   max_term_duplication = 2;	// 2 and 3 (4) are reasonable
+   max_basetype_size = 10;	// Needs to be 8 or bigger
+   flowoptions = FlowInfo::error_toomanyinstructions;
++  only_jumptables = false;
+   max_instructions = 100000;
+   max_baddata = 4;
+   infer_pointers = true;
+--- a/Ghidra/Features/Decompiler/src/decompile/cpp/architecture.hh
++++ b/Ghidra/Features/Decompiler/src/decompile/cpp/architecture.hh
+@@ -182,6 +182,7 @@
+   vector<AddrSpace *> inferPtrSpaces;	///< Set of address spaces in which a pointer constant is inferable
+   int4 funcptr_align;		///< How many bits of alignment a function ptr has
+   uint4 flowoptions;            ///< options passed to flow following engine
++  bool only_jumptables;		///< Nothing but the jump-tables of a function is wanted
+   uint4 max_instructions;	///< Maximum instructions that can be processed in one function
+   uint4 max_baddata;		///< Maximum number of bad instructions that one function can encounter
+   int4 alias_block_level;	///< Aliases blocked by 0=none, 1=struct, 2=array, 3=all
+--- a/Ghidra/Features/Decompiler/src/decompile/cpp/coreaction.cc
++++ b/Ghidra/Features/Decompiler/src/decompile/cpp/coreaction.cc
+@@ -1207,6 +1207,29 @@
+     }
+   }
+   return 0;
++}
++
++const int4 ActionJumpTablesOnly::min_size = 20000;
++
++int4 ActionJumpTablesOnly::apply(Funcdata &data)
++
++{
++  if (!data.getArch()->only_jumptables || data.isJumptableRecoveryOn()) return 0;
++  bool isClear = (data.numOps() >= min_size);
++  for(int4 i=0;i<data.numJumpTables();++i) {
++    JumpTable *jt = data.getJumpTable(i);
++    if (!jt->isLabelled() || jt->isPartial() || jt->numEntries() < 2)
++      isClear = false;
++  }
++  if (!isClear) {
++    for(int4 i=0;i<data.numJumpTables();++i)
++      data.getJumpTable(i)->clearLabels();
++    return 0;
++  }
++  for(int4 i=0;i<data.numJumpTables();++i)
++    data.getJumpTable(i)->addEarlyDefault();
++  data.stopProcessing();
++  return -1;			// Leave all groups
+ }
+ 
+ const int4 ActionEarlyRestart::min_size = 25000;
+@@ -5848,6 +5871,7 @@
+   registerAction(universalname,act);
+ 
+   act->addAction( new ActionStart("base"));
++  act->addAction( new ActionJumpTablesOnly("base"));
+   act->addAction( new ActionConstbase("base"));
+   act->addAction( new ActionNormalizeSetup("normalanalysis"));
+   act->addAction( new ActionDefaultParams("base"));
+--- a/Ghidra/Features/Decompiler/src/decompile/cpp/coreaction.hh
++++ b/Ghidra/Features/Decompiler/src/decompile/cpp/coreaction.hh
+@@ -211,6 +211,22 @@
+   virtual Action *clone(const ActionGroupList &grouplist) const {
+     if (!grouplist.contains(getGroup())) return (Action *)0;
+     return new ActionDeindirect(getGroup());
++  }
++  virtual int4 apply(Funcdata &data);
++};
++
++/// \brief Stop once the control-flow is known, if only the jump-tables are wanted
++///
++/// This is what the analysis of a whole program needs. In a large function, everything after this takes many times
++/// as long. The case labels may be counted from another number than in the C code, which is why other functions are
++/// always analyzed completely. So are those with a table that is in doubt, because that may recover more of it.
++class ActionJumpTablesOnly : public Action {
++  static const int4 min_size;	///< Number of PcodeOps from which to stop
++public:
++  ActionJumpTablesOnly(const string &g) : Action(0,"jumptablesonly",g) {}	///< Constructor
++  virtual Action *clone(const ActionGroupList &grouplist) const {
++    if (!grouplist.contains(getGroup())) return (Action *)0;
++    return new ActionJumpTablesOnly(getGroup());
+   }
+   virtual int4 apply(Funcdata &data);
+ };
+--- a/Ghidra/Features/Decompiler/src/decompile/cpp/funcdata_block.cc
++++ b/Ghidra/Features/Decompiler/src/decompile/cpp/funcdata_block.cc
+@@ -554,6 +554,8 @@
+       jt->recoverMultistage(&partial);
+     else
+       jt->recoverAddresses(&partial); // Analyze partial to recover jumptable addresses
++    if (glb->only_jumptables)
++      jt->recoverLabelsEarly(&partial);
+   }
+   catch(JumptableThunkError &err) {		// Thrown by recoverAddresses
+     return JumpTable::fail_thunk;
+@@ -686,6 +688,8 @@
+   //  if (trialjt.is_twostage())
+   //    warning("Jumptable maybe incomplete. Second-stage recovery not implemented",trialjt.Opaddress());
+   jt = new JumpTable(&trialjt); // Make the jumptable permanent
++  if (glb->only_jumptables)
++    jt->copyEarlyLabels(trialjt);
+   jumpvec.push_back(jt);
+   jt->setIndirectOp(op);		// Relink table back to original op
+   return jt;
+--- a/Ghidra/Features/Decompiler/src/decompile/cpp/ghidra_arch.cc
++++ b/Ghidra/Features/Decompiler/src/decompile/cpp/ghidra_arch.cc
+@@ -13,6 +13,7 @@
+  * See the License for the specific language governing permissions and
+  * limitations under the License.
+  */
++#include "flow.hh"
+ #include "ghidra_context.hh"
+ #include "loadimage_ghidra.hh"
+ #include "database_ghidra.hh"
+@@ -949,4 +950,13 @@
+   return true;
+ }
+ 
++/// This is how the analysis that looks for switches configures the decompiler. No one else asks for the tables
++/// with their structure without also asking for something that needs the complete analysis.
++/// \return \b true if only the jump-tables are of interest
++bool ArchitectureGhidra::sendsOnlyJumpTables(void) const
++
++{
++  return (flowoptions & FlowInfo::record_jumploads) != 0 && !sendsyntaxtree && !sendCcode && !sendParamMeasures;
++}
++
+ } // End namespace ghidra
+--- a/Ghidra/Features/Decompiler/src/decompile/cpp/ghidra_arch.hh
++++ b/Ghidra/Features/Decompiler/src/decompile/cpp/ghidra_arch.hh
+@@ -138,6 +138,7 @@
+   /// \param val is \b true to enable emitting
+   void setSendCCode(bool val) { sendCcode = val; }
+ 
++  bool sendsOnlyJumpTables(void) const;			///< Is there nothing to send but the jump-tables
+   bool getSendCCode(void) const { return sendCcode; }		///< Get the current setting for emitting source code
+ 
+   /// \brief Toggle whether recovered parameter information is emitted as part of the main decompile action
+--- a/Ghidra/Features/Decompiler/src/decompile/cpp/ghidra_process.cc
++++ b/Ghidra/Features/Decompiler/src/decompile/cpp/ghidra_process.cc
+@@ -299,6 +299,7 @@
+ #ifdef __REMOTE_SOCKET__
+     connect_to_console(fd);
+ #endif
++    ghidra->only_jumptables = ghidra->sendsOnlyJumpTables();
+     ghidra->allacts.getCurrent()->reset( *fd );
+     ghidra->allacts.getCurrent()->perform( *fd );
+   }
+@@ -323,6 +324,10 @@
+         ghidra->print->docFunction(fd);
+     }
+     encoder.closeElement(ELEM_DOC);
++  }
++  if (ghidra->only_jumptables) {
++    ghidra->only_jumptables = false;
++    ghidra->clearAnalysis(fd);	// This is not enough for any other request
+   }
+   sout.write("\000\000\001\017",4);
+ }
+--- a/Ghidra/Features/Decompiler/src/decompile/cpp/jumptable.cc
++++ b/Ghidra/Features/Decompiler/src/decompile/cpp/jumptable.cc
+@@ -1595,6 +1595,25 @@
+   return switchvn;
+ }
+ 
++Address JumpBasic::findGuardTarget(const JumpTable *jump) const
++
++{
++  const BlockBasic *switchbl = jump->getIndirectOp()->getParent();
++  for(int4 i=0;i<selectguards.size();++i) {
++    const PcodeOp *cbranch = selectguards[i].getBranch();
++    if (cbranch == (const PcodeOp *)0 || cbranch->isDead()) continue;
++    const BlockBasic *cbranchblock = cbranch->getParent();
++    if (cbranchblock->sizeOut() != 2) continue;
++    int4 indpath = selectguards[i].getPath();
++    if (cbranchblock->getFlipPath())
++      indpath = 1 - indpath;
++    if (cbranchblock->getOut(indpath) != switchbl) continue;
++    if (!switchbl->noInterveningStatement()) continue;
++    return ((const BlockBasic *)cbranchblock->getOut(1-indpath))->getStart();
++  }
++  return Address();
++}
++
+ bool JumpBasic::foldInGuards(Funcdata *fd,JumpTable *jump)
+ 
+ {
+@@ -2751,6 +2770,34 @@
+   }
+ }
+ 
++/// Normally this happens once the whole function has been analyzed. If only the table itself is wanted, there is
++/// no need for that, because the function that the addresses were recovered from has the same information.
++/// \param fd is the (partial) function that the addresses were recovered from
++void JumpTable::recoverLabelsEarly(Funcdata *fd)
++
++{
++  label.clear();
++  earlydefault = Address();
++  try {
++    recoverLabels(fd);
++    earlydefault = jmodel->findGuardTarget(this);
++  }
++  catch(LowlevelError &err) {
++    label.clear();
++  }
++}
++
++/// This can only happen once the control-flow is complete, because the table is used to follow it.
++void JumpTable::addEarlyDefault(void)
++
++{
++  if (earlydefault.isInvalid()) return;
++  for(int4 i=0;i<addresstable.size();++i)
++    if (addresstable[i] == earlydefault) return;	// One of the cases does the same
++  addresstable.push_back(earlydefault);
++  label.push_back(JumpValues::NO_LABEL);
++}
++
+ 
+ /// The unnormalized switch variable is recovered, and for each possible address table entry, the variable
+ /// value that produces it is calculated and stored as the formal \e case label for the associated code block.
+--- a/Ghidra/Features/Decompiler/src/decompile/cpp/jumptable.hh
++++ b/Ghidra/Features/Decompiler/src/decompile/cpp/jumptable.hh
+@@ -308,6 +308,12 @@
+   /// \param fd is the function containing the switch
+   /// \param jump is the JumpTable owning \b this model.
+   virtual bool foldInGuards(Funcdata *fd,JumpTable *jump)=0;
++
++  /// \brief Find where the guard leads that foldInGuards() would make the default case, without changing anything
++  ///
++  /// \param jump is the JumpTable owning \b this model
++  /// \return the target, or an invalid address if there is none
++  virtual Address findGuardTarget(const JumpTable *jump) const { return Address(); }
+ 
+   /// \brief Perform a sanity check on recovered addresses
+   ///
+@@ -421,6 +427,7 @@
+   virtual void buildLabels(Funcdata *fd,vector<Address> &addresstable,vector<uintb> &label,const JumpModel *orig) const;
+   virtual Varnode *foldInNormalization(Funcdata *fd,PcodeOp *indop);
+   virtual bool foldInGuards(Funcdata *fd,JumpTable *jump);
++  virtual Address findGuardTarget(const JumpTable *jump) const;
+   virtual bool sanityCheck(Funcdata *fd,PcodeOp *indop,vector<Address> &addresstable,
+ 			   vector<LoadTable> &loadpoints,vector<int4> *loadcounts);
+   virtual JumpModel *clone(JumpTable *jt) const;
+@@ -445,6 +452,7 @@
+   bool checkNormalDominance(void) const;
+   virtual bool foldInOneGuard(Funcdata *fd,GuardRecord &guard,JumpTable *jump);
+ public:
++  virtual Address findGuardTarget(const JumpTable *jump) const { return Address(); }	// Already part of the table
+   JumpBasic2(JumpTable *jt) : JumpBasic(jt) {}	///< Constructor
+   void initializeStart(const PathMeld &pMeld);	///< Pass in the prior PathMeld calculation
+   virtual bool recoverModel(Funcdata *fd,PcodeOp *indop,const JumpModel *previous,uint4 maxtablesize);
+@@ -486,6 +494,7 @@
+   virtual void buildLabels(Funcdata *fd,vector<Address> &addresstable,vector<uintb> &label,const JumpModel *orig) const;
+   // foldInNormalization inherited from JumpBasic
+   virtual bool foldInGuards(Funcdata *fd,JumpTable *jump) { return false; }
++  virtual Address findGuardTarget(const JumpTable *jump) const { return Address(); }
+   virtual bool sanityCheck(Funcdata *fd,PcodeOp *indop,vector<Address> &addresstable,
+ 			   vector<LoadTable> &loadpoints,vector<int4> *loadcounts) { return true; }
+   virtual JumpModel *clone(JumpTable *jt) const;
+@@ -566,6 +575,7 @@
+   vector<Address> addresstable; ///< Raw addresses in the jump-table
+   vector<IndexPair> block2addr;	///< Map from basic-blocks to address table index
+   vector<uintb> label;		///< The case label for each explicit target
++  Address earlydefault;		///< Address of the default case, if it was found with the labels
+   vector<LoadTable> loadpoints;	///< Any recovered in-memory data for the jump-table
+   Address opaddress;		///< Absolute address of the BRANCHIND jump
+   PcodeOp *indirect;		///< CPUI_BRANCHIND linked to \b this jump-table
+@@ -622,6 +632,10 @@
+   void recoverAddresses(Funcdata *fd);		///< Recover the raw jump-table addresses (the address table)
+   void recoverMultistage(Funcdata *fd);		///< Recover jump-table addresses keeping track of a possible previous stage
+   void matchModel(Funcdata *fd);		///< Try to match JumpTable model to the existing function
++  void recoverLabelsEarly(Funcdata *fd);			///< Recover labels right after the addresses
++  void copyEarlyLabels(const JumpTable &op2) { label = op2.label; earlydefault = op2.earlydefault; }	///< Copy the result of this
++  void addEarlyDefault(void);			///< Add the default case that was found with the labels
++  void clearLabels(void) { label.clear(); }			///< Forget the \e case labels
+   void recoverLabels(Funcdata *fd);		///< Recover the case labels for \b this jump-table
+   bool checkForMultistage(Funcdata *fd);	///< Check if this jump-table requires an additional recovery stage
+   void clear(void);				///< Clear instance specific data for \b this jump-table

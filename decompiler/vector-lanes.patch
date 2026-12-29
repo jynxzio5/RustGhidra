@@ -1,0 +1,19 @@
+Do not crash when a part of a vector register is read.
+
+The number of the lane was relative to the whole register, but used as if it was relative to the part of it that is
+being split. For the upper parts this read memory in front of the list.
+
+--- a/Ghidra/Features/Decompiler/src/decompile/cpp/subflow.cc
++++ b/Ghidra/Features/Decompiler/src/decompile/cpp/subflow.cc
+@@ -3969,8 +3969,9 @@
+ 	int4 outLanes,outSkip;
+ 	if (!description.restriction(numLanes, skipLanes, bytePos, outvn->getSize(), outLanes, outSkip)) {
+ 	  if (allowSubpieceTerminator) {
+-	    int4 laneIndex = description.getBoundary(bytePos);
+-	    if (laneIndex < 0 || laneIndex >= description.getNumLanes())	// Does piece start on lane boundary?
++	    // The position is relative to origvn, which may start at a later lane
++	    int4 laneIndex = description.getBoundary(description.getPosition(skipLanes) + bytePos);
++	    if (laneIndex < 0 || laneIndex >= skipLanes + numLanes)	// Does piece start on lane boundary?
+ 	      return false;
+ 	    if (description.getSize(laneIndex) <= outvn->getSize())		// Is the piece smaller than a lane?
+ 	      return false;

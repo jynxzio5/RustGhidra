@@ -1,0 +1,77 @@
+The same function always gives the same result.
+
+Two places compared the memory addresses of objects to put them in order. Because of that, a call could lose its
+arguments in one run and have them in the next one.
+
+--- a/Ghidra/Features/Decompiler/src/decompile/cpp/expression.hh
++++ b/Ghidra/Features/Decompiler/src/decompile/cpp/expression.hh
+@@ -54,7 +54,7 @@
+ inline bool PcodeOpNode::compareByHigh(const PcodeOpNode &a, const PcodeOpNode &b)
+ 
+ {
+-  return a.op->getIn(a.slot)->getHigh() < b.op->getIn(b.slot)->getHigh();
++  return a.op->getIn(a.slot)->getHigh()->getInstance(0)->getCreateIndex() < b.op->getIn(b.slot)->getHigh()->getInstance(0)->getCreateIndex();
+ }
+ 
+ /// \brief Node for a forward traversal of a Varnode expression
+--- a/Ghidra/Features/Decompiler/src/decompile/cpp/fspec.cc
++++ b/Ghidra/Features/Decompiler/src/decompile/cpp/fspec.cc
+@@ -1230,7 +1230,7 @@
+   if (!entry.empty()) {
+     lastClass = entry.back().isGrouped() ? TYPECLASS_GENERAL : entry.back().getType();
+   }
+-  entry.emplace_back(groupid);
++  entry.emplace_back(groupid,entry.size());
+   entry.back().decode(decoder,normalstack,grouped,entry);
+   if (splitFloat) {
+     type_class currentClass = grouped ? TYPECLASS_GENERAL : entry.back().getType();
+@@ -1825,11 +1825,15 @@
+     else if (typeint == 1) {
+       if ((*iter).getMinSize() != opentry.getMinSize())
+ 	typeint = 0;
+-      else
+-	*iter = opentry;	// Replace with the containing entry
++      else {			// Replace with the containing entry
++	int4 pos = (*iter).getPosition();
++	*iter = opentry;
++	(*iter).setPosition(pos);
++      }
+     }
+     if (typeint == 0)
+       entry.push_back(opentry);
++      entry.back().setPosition(entry.size()-1);
+   }
+ }
+ 
+@@ -1900,8 +1904,8 @@
+   int4 grpb = b.entry->getGroup();
+   if (grpa != grpb)
+     return (grpa < grpb);
+-  if (entry != b.entry)		// Compare entry pointers directly
+-    return (entry < b.entry);
++  if (entry != b.entry)		// Within a group, use the order of the prototype model
++    return (entry->getPosition() < b.entry->getPosition());
+   if (entry->isExclusion()) {
+     return (offset < b.offset);
+   }
+--- a/Ghidra/Features/Decompiler/src/decompile/cpp/fspec.hh
++++ b/Ghidra/Features/Decompiler/src/decompile/cpp/fspec.hh
+@@ -113,6 +113,7 @@
+   int4 minsize;			///< Minimum bytes allowed for the logical value
+   int4 alignment;		///< How much alignment (0 means only 1 logical value is allowed)
+   int4 numslots;		///< (Maximum) number of slots that can store separate parameters
++  int4 position;		///< Position within the list of entries, to order entries of the same group
+   JoinRecord *joinrec;		///< Non-null if this is logical variable from joined pieces
+   static const ParamEntry *findEntryByStorage(const list<ParamEntry> &entryList,const VarnodeData &vn);
+   void resolveFirst(list<ParamEntry> &curList);	///< Mark if \b this is the first ParamEntry in its storage class
+@@ -122,7 +123,9 @@
+   /// \brief Is the logical value left-justified within its container
+   bool isLeftJustified(void) const { return (((flags&force_left_justify)!=0)||(!spaceid->isBigEndian())); }
+ public:
+-  ParamEntry(int4 grp) { groupSet.push_back(grp); }	///< Constructor for use with decode
++  ParamEntry(int4 grp,int4 pos) { groupSet.push_back(grp); position = pos; }	///< Constructor for use with decode
++  int4 getPosition(void) const { return position; }	///< Get the position within the list of entries
++  void setPosition(int4 pos) { position = pos; }	///< Set the position within the list of entries
+   int4 getGroup(void) const { return groupSet[0]; }	///< Get the group id \b this belongs to
+   const vector<int4> &getAllGroups(void) const { return groupSet; }	///< Get all group numbers \b this overlaps
+   bool groupOverlap(const ParamEntry &op2) const;	///< Check if \b this and op2 occupy any of the same groups

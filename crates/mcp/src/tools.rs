@@ -84,8 +84,8 @@ pub struct Decompile {
     functions: Vec<String>,
     /// First line to show, to go on reading one very long function.
     from_line: Option<usize>,
-    /// How long one function may take. 40 if left out, because many agents give up on a call after
-    /// a minute. Functions with more than ten thousand instructions can need far more. At most 3600.
+    /// How long to wait for the code. 45 if left out, because many agents give up on a call after a
+    /// minute. A very large function that takes longer goes on in the background. At most 3600.
     seconds: Option<u64>,
 }
 

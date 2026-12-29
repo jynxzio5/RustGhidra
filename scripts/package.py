@@ -42,7 +42,7 @@ def main() -> None:
     for name in ["LICENSE", "NOTICE", "README.md"]:
         shutil.copy2(TOP / name, folder)
     if not WINDOWS:
-        shutil.copy2(TOP / "crates/app/icon/icon.svg", folder)
+        shutil.copy2(TOP / "crates/app/icon/icon.png", folder)
         menu = shutil.copy2(TOP / "packaging/add-to-menu.sh", folder)
         os.chmod(menu, 0o755)
     result = archive(folder)

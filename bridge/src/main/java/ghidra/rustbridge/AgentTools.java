@@ -64,9 +64,7 @@ class AgentTools {
 
 	// Used only on the job lane.
 	/** Many agents give up on a call after a minute, so none of these comes close to one. */
-	private static final int ONE_FUNCTION_SECONDS = 40;
-	private static final int EACH_OF_ALL_SECONDS = 20;
-	private static final int ALL_FUNCTIONS_SECONDS = 40;
+	private static final int DECOMPILE_SECONDS = 45;
 
 	private static final int LARGE_DATA = 4096;
 	private static final Map<String, String> FILE_STARTS = Map.ofEntries(
@@ -89,6 +87,11 @@ class AgentTools {
 		this.session = session;
 		this.patches = patches;
 		this.scripts = scripts;
+	}
+
+	/** Ends work that goes on in the background, before the program is closed. */
+	void stop() {
+		decompiling.stop();
 	}
 
 	Map<String, Route> routes() {
@@ -389,9 +392,8 @@ class AgentTools {
 				row.addProperty("error", e.getMessage());
 			}
 		}
-		int seconds = seconds(p, ONE_FUNCTION_SECONDS);
 		Map<Address, Decompiling.Result> results = decompiling.all(program,
-			new LinkedHashSet<>(wanted.values()), seconds, seconds + 5, monitor);
+			new LinkedHashSet<>(wanted.values()), seconds(p, DECOMPILE_SECONDS), true, monitor);
 		for (JsonObject row : order) {
 			Function function = wanted.get(row);
 			if (function != null) {
@@ -399,8 +401,11 @@ class AgentTools {
 				row.addProperty("address", function.getEntryPoint().toString());
 				row.addProperty("name", function.getName(true));
 				row.addProperty("code", result == null ? null : result.code());
-				row.addProperty("error", result == null
-						? "There was no time left for this one. Ask for it again." : result.error());
+				row.addProperty("error", result != null ? result.error()
+						: decompiling.isWorkingOn(function)
+								? "This large function is still being decompiled, in the background. " +
+									"Ask for it again to get the code."
+								: "There was no time left for this one. Ask for it again.");
 				row.addProperty("too_large", result != null && result.tooLarge());
 				JsonArray callers = new JsonArray();
 				function.getCallingFunctions(monitor)
@@ -560,7 +565,7 @@ class AgentTools {
 			TaskMonitor monitor) throws Exception {
 		List<Function> functions = functionsWithCode(program);
 		Map<Address, Decompiling.Result> results = decompiling.all(program, functions,
-			EACH_OF_ALL_SECONDS, ALL_FUNCTIONS_SECONDS, monitor);
+			DECOMPILE_SECONDS, false, monitor);
 		int waiting = 0;
 		JsonArray failed = new JsonArray();
 		for (Function function : functions) {
@@ -1055,8 +1060,9 @@ class AgentTools {
 				throw new BridgeException("decompiler", decompiler.getLastMessage());
 			}
 		}
-		HighFunction high = Decompiling.one(decompiler, function, ONE_FUNCTION_SECONDS, monitor)
-				.getHighFunction();
+		HighFunction high =
+			Decompiling.one(decompiler, function, Decompiling.MOST_SECONDS, monitor)
+					.getHighFunction();
 		if (high == null) {
 			throw new BridgeException("decompiler",
 				"Could not decompile " + function.getName(true) + " to find its variables");
@@ -1113,7 +1119,7 @@ class AgentTools {
 		List<Function> missing = new ArrayList<>(functions);
 		missing.removeIf(function -> files.containsKey(function.getEntryPoint()));
 		Map<Address, Decompiling.Result> results = decompiling.all(program, missing,
-			EACH_OF_ALL_SECONDS, ALL_FUNCTIONS_SECONDS, monitor);
+			DECOMPILE_SECONDS, false, monitor);
 		for (Function function : missing) {
 			Decompiling.Result result = results.get(function.getEntryPoint());
 			if (result == null) {

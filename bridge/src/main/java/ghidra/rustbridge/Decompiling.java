@@ -19,6 +19,7 @@ import java.nio.file.*;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BooleanSupplier;
 
 import com.sun.management.OperatingSystemMXBean;
 
@@ -29,76 +30,178 @@ import ghidra.util.exception.CancelledException;
 import ghidra.util.task.*;
 
 /**
- * Decompiles many functions at once, and keeps what came out until the program changes. A few huge
- * functions can take the decompiler hours and all memory, so everything here has a limit.
+ * Decompiles many functions at once, and keeps what came out until the program changes. A request
+ * only waits for so long. Functions that take longer are finished in the background, for the next
+ * one. Some can still use up all memory, so everything here has a limit.
  */
 class Decompiling {
+
+	/** The longest a function may take, unless a request wants to wait longer than that. */
+	static final int MOST_SECONDS = 600;
 
 	/** What became of a function: its code, or why there is none after trying for some seconds. */
 	record Result(Function function, String code, String error, boolean tooLarge, int seconds) {}
 
-	private final Map<Address, Result> cache = new ConcurrentHashMap<>();
-	private final AtomicLong cachedCharacters = new AtomicLong();
-	private Program cacheProgram;
-	private long cacheModification;
+	/** What is known about one state of the program, and the work on it. */
+	private static class State {
+		private final Program program;
+		private final long modification;
+		private final Map<Address, Result> results = new ConcurrentHashMap<>();
+		private final Set<Address> unfinished = ConcurrentHashMap.newKeySet();
+		private final AtomicLong characters = new AtomicLong();
+		private final TaskMonitor work = new TaskMonitorAdapter(true);
+		private final ExecutorService pool = Executors.newCachedThreadPool(r -> {
+			Thread t = new Thread(r, "Bridge-Decompiling");
+			t.setDaemon(true);
+			return t;
+		});
+
+		State(Program program) {
+			this.program = program;
+			this.modification = program.getModificationNumber();
+		}
+
+		boolean isCurrent(Program now) {
+			return program == now && modification == now.getModificationNumber();
+		}
+
+		boolean hasRoom() {
+			return characters.get() < Runtime.getRuntime().maxMemory() / 8;
+		}
+
+		void remember(Result result) {
+			results.put(result.function().getEntryPoint(), result);
+			characters.addAndGet(result.code() == null ? 0 : result.code().length());
+		}
+
+		void stop() {
+			work.cancel();
+			pool.shutdown();
+		}
+	}
+
+	/** One call of {@link #all}. Its workers finish what they have begun after it is over. */
+	private static class Request {
+		private final State state;
+		private final Queue<Function> queue;
+		private final TaskMonitor monitor;
+		private final int limit;
+		private int workers;
+		private boolean over;
+		private Exception failure;
+
+		Request(State state, Queue<Function> queue, TaskMonitor monitor, int limit, int workers) {
+			this.state = state;
+			this.queue = queue;
+			this.monitor = monitor;
+			this.limit = limit;
+			this.workers = workers;
+		}
+
+		synchronized Function next() {
+			Function function = over || state.work.isCancelled() ? null : queue.poll();
+			if (function != null) {
+				state.unfinished.add(function.getEntryPoint());
+			}
+			return function;
+		}
+
+		synchronized void finished(Function function) {
+			state.unfinished.remove(function.getEntryPoint());
+			if (!over) {
+				monitor.incrementProgress(1);
+			}
+			notifyAll();
+		}
+
+		synchronized void workerEnds(Exception reason) {
+			workers--;
+			if (reason != null) {
+				failure = reason;
+			}
+			notifyAll();
+		}
+	}
+
+	private State state;
 
 	/**
-	 * Decompiles on every core. Functions that were not reached in time are missing from the
+	 * Decompiles on every core. Functions that were not finished in time are missing from the
 	 * result. Asking again goes on with those.
 	 * @param program the program
 	 * @param functions the functions to decompile
-	 * @param seconds how long one function may take
-	 * @param total how many seconds all of them may take together
+	 * @param seconds how long to wait for them
+	 * @param again whether to give another chance to functions that were too large
 	 * @param monitor shows progress and stops the work
 	 * @return what came out, by entry point
 	 * @throws Exception if the work was stopped or the decompiler does not start
 	 */
 	Map<Address, Result> all(Program program, Collection<Function> functions, int seconds,
-			int total, TaskMonitor monitor) throws Exception {
-		if (cacheProgram != program || cacheModification != program.getModificationNumber() ||
-			cachedCharacters.get() > Runtime.getRuntime().maxMemory() / 8) {
-			cache.clear();
-			cachedCharacters.set(0);
-			cacheProgram = program;
-			cacheModification = program.getModificationNumber();
+			boolean again, TaskMonitor monitor) throws Exception {
+		long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(seconds);
+		if (state != null && !(state.isCurrent(program) && state.hasRoom())) {
+			stop();
 		}
+		if (state == null) {
+			state = new State(program);
+		}
+		State now = state;
+		int limit = Math.max(seconds, MOST_SECONDS);
+		Set<Address> waiting = new HashSet<>();
 		Map<Function, Long> missing = new HashMap<>();
 		for (Function function : functions) {
-			Result known = cache.get(function.getEntryPoint());
-			if (known == null || (known.tooLarge() && known.seconds() < seconds)) {
+			Address entry = function.getEntryPoint();
+			// Looked at in this order, because it moves from one to the other when it is finished.
+			boolean unfinished = now.unfinished.contains(entry);
+			Result known = now.results.get(entry);
+			if (known != null && !(again && known.tooLarge() && known.seconds() < limit)) {
+				continue;
+			}
+			waiting.add(entry);
+			if (!unfinished) {
+				now.results.remove(entry);
 				missing.put(function, function.getBody().getNumAddresses());
 			}
 		}
-		if (!missing.isEmpty()) {
-			// With the largest first, no core is left alone with one at the end.
-			Queue<Function> queue = new ConcurrentLinkedQueue<>(missing.keySet()
-					.stream()
-					.sorted(Comparator.comparing(missing::get, Comparator.reverseOrder()))
-					.toList());
-			monitor.initialize(functions.size(), "Decompiling");
-			monitor.setProgress(functions.size() - missing.size());
-			int threads = Math.clamp(Runtime.getRuntime().availableProcessors() - 1, 1, missing.size());
-			try (Limits limits = new Limits(monitor, total);
-					ExecutorService pool = Executors.newFixedThreadPool(threads)) {
-				List<Future<?>> workers = new ArrayList<>();
-				for (int i = 0; i < threads; i++) {
-					workers.add(pool.submit(() -> {
-						work(program, queue, seconds, limits, monitor);
-						return null;
-					}));
-				}
-				for (Future<?> worker : workers) {
-					worker.get();
+		monitor.initialize(functions.size(), "Decompiling");
+		monitor.setProgress(functions.size() - waiting.size());
+		// With the largest first, no core is left alone with one at the end.
+		Queue<Function> queue = new ArrayDeque<>(missing.keySet()
+				.stream()
+				.sorted(Comparator.comparing(missing::get, Comparator.reverseOrder()))
+				.toList());
+		int cores = Runtime.getRuntime().availableProcessors() - 1 - now.unfinished.size();
+		int workers = Math.min(Math.max(cores, 1), missing.size());
+		Request request = new Request(now, queue, monitor, limit, workers);
+		for (int i = 0; i < workers; i++) {
+			now.pool.execute(() -> work(now, request));
+		}
+
+		synchronized (request) {
+			try {
+				while (request.failure == null && !monitor.isCancelled()) {
+					waiting.removeIf(now.results::containsKey);
+					long left = TimeUnit.NANOSECONDS.toMillis(end - System.nanoTime());
+					boolean ends = request.workers == 0 &&
+						waiting.stream().noneMatch(now.unfinished::contains);
+					if (waiting.isEmpty() || left <= 0 || ends) {
+						break;
+					}
+					request.wait(Math.min(left, 100));
 				}
 			}
-			catch (ExecutionException e) {
-				throw e.getCause() instanceof Exception cause ? cause : e;
+			finally {
+				request.over = true;
 			}
+		}
+		if (monitor.isCancelled() || request.failure != null) {
+			stop();
 			monitor.checkCancelled();
+			throw request.failure;
 		}
 		Map<Address, Result> found = new HashMap<>();
 		for (Function function : functions) {
-			Result result = cache.get(function.getEntryPoint());
+			Result result = now.results.get(function.getEntryPoint());
 			if (result != null) {
 				found.put(function.getEntryPoint(), result);
 			}
@@ -106,41 +209,80 @@ class Decompiling {
 		return found;
 	}
 
-	private void work(Program program, Queue<Function> queue, int seconds, Limits limits,
-			TaskMonitor monitor) throws BridgeException {
-		DecompInterface decompiler = open(program, false);
-		try {
-			Function function;
-			while (!limits.isCancelled() && (function = queue.poll()) != null) {
-				long start = System.nanoTime();
-				DecompileResults results = decompiler.decompileFunction(function, seconds, limits);
-				DecompiledFunction code = results.getDecompiledFunction();
-				if (code != null) {
-					remember(new Result(function, code.getC(), null, false, seconds));
-				}
-				else if (!limits.isCancelled()) {
-					String error = results.isTimedOut() ? tooSlow(function, seconds)
-							: String.valueOf(results.getErrorMessage()).strip();
-					remember(new Result(function, null, error, results.isTimedOut(), seconds));
-				}
-				else {
-					// Without this, the next try would run out of memory on the same functions.
-					if (limits.ranOutOfMemory() && System.nanoTime() - start > 5_000_000_000L) {
-						remember(new Result(function, null, tooBig(function), true, seconds));
-					}
-					return;
-				}
-				monitor.incrementProgress(1);
-			}
+	/** {@return whether a function is being decompiled in the background} */
+	boolean isWorkingOn(Function function) {
+		return state != null && state.unfinished.contains(function.getEntryPoint());
+	}
+
+	/** Ends all work and waits for that, so that the program can be closed. */
+	void stop() {
+		State old = state;
+		state = null;
+		if (old == null) {
+			return;
 		}
-		finally {
-			decompiler.dispose();
+		old.stop();
+		try {
+			old.pool.awaitTermination(5, TimeUnit.SECONDS);
+		}
+		catch (InterruptedException e) {
+			Thread.currentThread().interrupt();
 		}
 	}
 
-	private void remember(Result result) {
-		cache.put(result.function().getEntryPoint(), result);
-		cachedCharacters.addAndGet(result.code() == null ? 0 : result.code().length());
+	private static void work(State state, Request request) {
+		Exception failure = null;
+		DecompInterface decompiler = null;
+		try {
+			decompiler = open(state.program, false);
+			Function function;
+			while ((function = request.next()) != null) {
+				try {
+					decompile(state, decompiler, function, request.limit);
+				}
+				finally {
+					request.finished(function);
+				}
+			}
+		}
+		catch (Exception e) {
+			failure = state.work.isCancelled() ? null : e;
+		}
+		finally {
+			if (decompiler != null) {
+				decompiler.dispose();
+			}
+			request.workerEnds(failure);
+		}
+	}
+
+	private static void decompile(State state, DecompInterface decompiler, Function function,
+			int seconds) {
+		long start = System.nanoTime();
+		// What comes out after a change would be a mixture, and nobody would get to see it.
+		try (Limits limits = new Limits(state.work, seconds,
+			() -> !state.isCurrent(state.program))) {
+			DecompileResults results =
+				decompiler.decompileFunction(function, seconds + 5, limits);
+			DecompiledFunction code = results.getDecompiledFunction();
+			if (code != null) {
+				state.remember(new Result(function, code.getC(), null, false, seconds));
+			}
+			else if (limits.ranOutOfMemory()) {
+				// The small ones that are stopped with a large one get another try.
+				if (System.nanoTime() - start > 5_000_000_000L) {
+					state.remember(new Result(function, null, tooBig(function), true, 0));
+				}
+			}
+			else if (limits.tookTooLong() || results.isTimedOut()) {
+				state.remember(
+					new Result(function, null, tooSlow(function, seconds), true, seconds));
+			}
+			else if (!limits.isCancelled()) {
+				String error = String.valueOf(results.getErrorMessage()).strip();
+				state.remember(new Result(function, null, error, false, seconds));
+			}
+		}
 	}
 
 	static DecompInterface open(Program program, boolean syntaxTree) throws BridgeException {
@@ -169,7 +311,7 @@ class Decompiling {
 	 */
 	static DecompileResults one(DecompInterface decompiler, Function function, int seconds,
 			TaskMonitor monitor) throws BridgeException, CancelledException {
-		try (Limits limits = new Limits(monitor, seconds)) {
+		try (Limits limits = new Limits(monitor, seconds, () -> false)) {
 			// The limits come first, and they know more about the reason.
 			DecompileResults results =
 				decompiler.decompileFunction(function, seconds + 5, limits);
@@ -230,11 +372,14 @@ class Decompiling {
 		private final long allowed;
 		private final long memory = available();
 		private final ScheduledFuture<?> watch;
+		private final BooleanSupplier isUseless;
 		private volatile boolean outOfMemory;
+		private volatile boolean outOfTime;
 
-		Limits(TaskMonitor parent, int seconds) {
+		Limits(TaskMonitor parent, int seconds, BooleanSupplier isUseless) {
 			super(true);
 			this.parent = parent;
+			this.isUseless = isUseless;
 			allowed = TimeUnit.SECONDS.toNanos(seconds);
 			parent.addCancelledListener(follow);
 			if (parent.isCancelled()) {
@@ -247,6 +392,10 @@ class Decompiling {
 			return outOfMemory;
 		}
 
+		boolean tookTooLong() {
+			return outOfTime;
+		}
+
 		private void look() {
 			long now = available();
 			// If other programs use the memory, stopping would not help.
@@ -255,6 +404,10 @@ class Decompiling {
 				cancel();
 			}
 			if (System.nanoTime() - start > allowed) {
+				outOfTime = true;
+				cancel();
+			}
+			if (isUseless.getAsBoolean()) {
 				cancel();
 			}
 		}

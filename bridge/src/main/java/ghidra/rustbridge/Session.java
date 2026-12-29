@@ -59,14 +59,13 @@ class Session {
 	private static final int MAX_BYTES_PER_REQUEST = 1 << 16;
 	private static final int MAX_BYTES_PER_ROW = 8;
 	private static final int DEFAULT_LIMIT = 200_000;
-	private static final int DECOMPILE_TIMEOUT_SECONDS = 60;
 
 	/**
-	 * How long the analysis looks for switches in one function. Ghidra gives it 60 seconds, which
-	 * only functions use up that never finish, while everything else waits for them. The slowest
-	 * switch in a 240 MB program took 4 seconds to find.
+	 * How long the analysis looks for switches in one function. When it gives up, code is missing
+	 * from the program without a word, so this has to be enough on a slow and busy computer. The
+	 * largest function in a 240 MB program takes 13 seconds.
 	 */
-	private static final int SWITCH_SECONDS = 12;
+	private static final int SWITCH_SECONDS = 180;
 	private static final String SWITCH_SECONDS_OPTION =
 		"Decompiler Switch Analysis.Analysis Decompiler Timeout (sec)";
 
@@ -76,6 +75,8 @@ class Session {
 
 	private final BiConsumer<String, JsonElement> events;
 	private final ScriptTools scripts = new ScriptTools(this);
+	private final PatchTools patches = new PatchTools(this);
+	private final AgentTools agents = new AgentTools(this, patches, scripts);
 	private final ProjectManager projectManager = new BridgeProjectManager();
 
 	private volatile Project project;
@@ -135,10 +136,9 @@ class Session {
 		r.put("edit.undo", query((p, m) -> undoOrRedo(true)));
 		r.put("edit.redo", query((p, m) -> undoOrRedo(false)));
 		r.putAll(new TypeTools(this).routes());
-		PatchTools patches = new PatchTools(this);
 		r.putAll(patches.routes());
 		r.putAll(scripts.routes());
-		r.putAll(new AgentTools(this, patches, scripts).routes());
+		r.putAll(agents.routes());
 		return r;
 	}
 
@@ -327,6 +327,7 @@ class Session {
 				saveProgram(p, monitor);
 			}
 		}
+		agents.stop();
 		program = null;
 		saveOnExit = false;
 		ListingIndex old = index;
@@ -372,6 +373,7 @@ class Session {
 
 	void dispose() {
 		scripts.dispose();
+		agents.stop();
 		Program current = program;
 		program = null;
 		if (current != null) {
@@ -1027,7 +1029,7 @@ class Session {
 			throw new BridgeException("no_function", "No function at " + address);
 		}
 		DecompileResults results = Decompiling.one(decompilerFor(current), function,
-			seconds(p, DECOMPILE_TIMEOUT_SECONDS), monitor);
+			seconds(p, Decompiling.MOST_SECONDS), monitor);
 		ClangTokenGroup markup = results.getCCodeMarkup();
 		if (markup == null) {
 			throw new BridgeException("decompiler", results.getErrorMessage());
