@@ -3,9 +3,11 @@
 mod chrome;
 mod debugger;
 mod dialogs;
+mod updating;
 
 use std::{
     cell::Cell,
+    ffi::OsString,
     path::PathBuf,
     rc::Rc,
     sync::{Arc, LazyLock},
@@ -43,6 +45,7 @@ use crate::{
     },
     session::{Direction, Level, Phase, Session, SessionEvent, StartWith, Wanted},
     settings::{Settings, Style},
+    updates::Updates,
     views::View,
 };
 use dialogs::{
@@ -62,6 +65,7 @@ const LEFT_WIDTH: gpui::Pixels = px(330.);
 
 pub struct Workspace {
     session: Entity<Session>,
+    updates: Entity<Updates>,
     focus: FocusHandle,
     dock: Entity<DockArea>,
     skin: Rc<DockSkin>,
@@ -164,13 +168,18 @@ impl Workspace {
         cx.subscribe_in(&debugging, window, Self::on_debug_event)
             .detach();
 
+        let updates = cx.new(Updates::new);
+        cx.observe(&updates, |_, _, cx| cx.notify()).detach();
+        cx.subscribe_in(&updates, window, Self::on_update_event)
+            .detach();
+
         let may_close = Rc::new(Cell::new(false));
         let this = cx.weak_entity();
         let allowed = may_close.clone();
         window.on_window_should_close(cx, move |window, cx| {
             allowed.get()
                 || this
-                    .update(cx, |this, cx| this.try_close(window, cx))
+                    .update(cx, |this, cx| this.try_close(None, window, cx))
                     .unwrap_or(true)
         });
 
@@ -178,6 +187,7 @@ impl Workspace {
         window.focus(&focus, cx);
         let this = Self {
             session,
+            updates,
             focus,
             dock,
             skin,
@@ -630,13 +640,19 @@ impl Workspace {
         });
     }
 
-    /// Returns whether the window may close right now.
-    fn try_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    /// Returns whether the window may close right now. The app starts `again` with these arguments.
+    fn try_close(
+        &mut self,
+        again: Option<Vec<OsString>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if !self.session.read(cx).edit.changed {
+            Self::start_again(again);
             self.session.update(cx, |session, _| session.shut_down());
             return true;
         }
-        self.with_edits_settled(window, cx, |this, save, window, cx| {
+        self.with_edits_settled(window, cx, move |this, save, window, cx| {
             let session = this.session.read(cx);
             let settled = if save {
                 session.request::<Value>("program.save", json!({}))
@@ -644,11 +660,12 @@ impl Workspace {
                 // Goes back to the last save, which is not in the program's own file yet.
                 session.request::<Value>("program.close", json!({ "save": false }))
             };
+            let again = again.clone();
             cx.spawn_in(window, async move |this, cx| {
                 let settled = settled.await;
                 this.update_in(cx, |this, window, cx| match settled {
-                    Ok(_) => this.finish_closing(window, cx),
-                    Err(_) if !save => this.finish_closing(window, cx),
+                    Ok(_) => this.finish_closing(again, window, cx),
+                    Err(_) if !save => this.finish_closing(again, window, cx),
                     // Keep the window, and the edits, if they could not be written.
                     Err(error) => this.session.update(cx, |session, cx| {
                         session.notice(Level::Error, format!("Not saved: {error}"), cx);
@@ -660,14 +677,20 @@ impl Workspace {
         false
     }
 
-    fn finish_closing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn finish_closing(
+        &mut self,
+        again: Option<Vec<OsString>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        Self::start_again(again);
         self.may_close.set(true);
         self.session.update(cx, |session, _| session.shut_down());
         window.remove_window();
     }
 
     fn quit(&mut self, _: &Quit, window: &mut Window, cx: &mut Context<Self>) {
-        if self.try_close(window, cx) {
+        if self.try_close(None, window, cx) {
             window.remove_window();
         }
     }
@@ -1495,6 +1518,12 @@ impl Render for Workspace {
                 dialogs::about(engine, window, cx);
             }))
             .on_action(|_: &ShowManual, _, cx| cx.open_url(MANUAL))
+            .on_action(cx.listener(|this, _: &CheckForUpdates, _, cx| {
+                this.updates
+                    .update(cx, |updates, cx| updates.check(true, cx));
+            }))
+            .on_action(cx.listener(Self::switch_update_check))
+            .on_action(cx.listener(Self::show_update))
             .on_action(cx.listener(Self::choose_from))
             .on_action(cx.listener(Self::find))
             .on_action(cx.listener(Self::find_next))

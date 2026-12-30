@@ -32,6 +32,7 @@ import ghidra.util.task.TaskMonitor;
  * keeps its original value in a property, so patches can be listed and taken back at any time.
  */
 final class PatchTools {
+	/** Projects have this name in them, so it stays as it was before the app became RustGhidra. */
 	private static final String ORIGINALS = "rustGhidra.original";
 	private static final int MOST_BYTES = 1 << 16;
 	private static final int MOST_ROWS = 100_000;

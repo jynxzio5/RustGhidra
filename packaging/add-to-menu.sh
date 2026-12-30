@@ -1,5 +1,5 @@
 #!/bin/sh
-# Adds rustGhidra to the applications menu, for this user only. Run it again after moving the folder.
+# Adds RustGhidra to the applications menu, for this user only. Run it again after moving the folder.
 set -e
 folder=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 data=${XDG_DATA_HOME:-$HOME/.local/share}
@@ -11,7 +11,7 @@ program=$(printf '%s' "$folder/rustghidra" | sed 's/\\/\\\\\\\\/g; s/["`$]/\\\\&
 cat > "$data/applications/rustghidra.desktop" <<END
 [Desktop Entry]
 Type=Application
-Name=rustGhidra
+Name=RustGhidra
 Comment=Read and change compiled programs
 Exec="$program"
 Icon=rustghidra
@@ -19,4 +19,4 @@ Terminal=false
 Categories=Development;Debugger;
 StartupWMClass=rustghidra
 END
-echo "rustGhidra is in the applications menu now."
+echo "RustGhidra is in the applications menu now."

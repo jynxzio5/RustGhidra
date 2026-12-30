@@ -1,4 +1,4 @@
-// Part of rustGhidra, under the Apache License 2.0.
+// Part of RustGhidra, under the Apache License 2.0.
 /// \file memory.cc
 /// \brief Memory management for the many small objects the decompiler consists of
 ///

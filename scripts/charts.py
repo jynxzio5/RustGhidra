@@ -28,7 +28,7 @@ THEMES = {
 }  # fmt: skip
 
 # The modules of Ghidra 12.2 that are in the packages. Lines that are not empty, without tests. The Java
-# includes Ghidra's own windows, which rustGhidra never opens.
+# includes Ghidra's own windows, which RustGhidra never opens.
 ENGINE = [("Loading, analysis, file formats", "Java", 1_788_371), ("Decompiler", "C++", 173_433)]
 
 # Seconds, measured on December 29, 2026 on Windows 11 with 12 cores, on a 240 MB program with 4,817
@@ -125,7 +125,7 @@ def grid(picture: Picture, y: float, parts: list[tuple[str, str, int]], lines: i
 
 def languages(folder: Path) -> None:
     ours = [
-        ("Window", "Rust", code_in("crates/app", ".rs")),
+        ("Window", "Rust", code_in("crates/app", ".rs") + code_in("crates/updater", ".rs")),
         ("Debugger", "Rust", code_in("crates/debugger", ".rs")),
         ("Agent server", "Rust", code_in("crates/mcp", ".rs")),
         ("Engine link", "Rust", code_in("crates/engine", ".rs")),
@@ -138,8 +138,8 @@ def languages(folder: Path) -> None:
         for name in ["Rust", "Java", "C++"]
     }
     says = ", ".join(f"{name} {percent}%" for name, percent in share.items())
-    picture = Picture(f"The code of rustGhidra by language: {says}")
-    picture.text(0, 16, "Written for rustGhidra", 15, fill="text", weight="600")
+    picture = Picture(f"The code of RustGhidra by language: {says}")
+    picture.text(0, 16, "Written for RustGhidra", 15, fill="text", weight="600")
     picture.text(0, 36, f"{total:,} lines of code. One square is 50 lines.")
     x = WIDTH - 236
     for name, percent in share.items():
@@ -159,10 +159,10 @@ def seconds(value: float) -> str:
 
 
 def speed(folder: Path) -> None:
-    picture = Picture("Seconds that Ghidra 12.2 and rustGhidra take for the same work")
+    picture = Picture("Seconds that Ghidra 12.2 and RustGhidra take for the same work")
     picture.text(0, 16, "Seconds, shorter is better", 15, fill="text", weight="600")
     x = WIDTH - 216
-    for name, color in [("Ghidra 12.2", "other"), ("rustGhidra", "Rust")]:
+    for name, color in [("Ghidra 12.2", "other"), ("RustGhidra", "Rust")]:
         picture.box(x, 6, 11, color)
         picture.text(x + 17, 16, name, 12, fill="text")
         x += 112

@@ -142,9 +142,18 @@ fn file_menu(menu: PopupMenu, now: &Now) -> PopupMenu {
     )
 }
 
-fn help_menu(menu: PopupMenu) -> PopupMenu {
+fn help_menu(menu: PopupMenu, now: &Now) -> PopupMenu {
+    let look = now.settings.check_for_updates;
     menu.menu("Shortcuts on the web…", Box::new(ShowManual))
-        .menu("About rustGhidra…", Box::new(ShowAbout))
+        .separator()
+        .menu("Check for updates", Box::new(CheckForUpdates))
+        .menu_with_check(
+            "Check for updates at the start",
+            look,
+            Box::new(SwitchUpdateCheck),
+        )
+        .separator()
+        .menu("About RustGhidra…", Box::new(ShowAbout))
 }
 
 fn standard_menus(now: Now) -> Vec<(&'static str, Menu)> {
@@ -232,7 +241,7 @@ fn standard_menus(now: Now) -> Vec<(&'static str, Menu)> {
             }),
         ),
         ("Debug", with(debugger_menu)),
-        ("Help", with(|menu, _| help_menu(menu))),
+        ("Help", with(help_menu)),
     ]
 }
 
@@ -437,7 +446,7 @@ fn ida_menus(now: Now) -> Vec<(&'static str, Menu)> {
                 })
             }),
         ),
-        ("Help", with(|menu, _, _, _| help_menu(menu))),
+        ("Help", with(|menu, now, _, _| help_menu(menu, now))),
     ]
 }
 
@@ -507,6 +516,8 @@ impl Workspace {
         });
         TitleBar::new().child(
             h_flex()
+                .flex_1()
+                .pr_2()
                 .gap_1()
                 .child(img(LOGO.clone()).size(px(20.)))
                 .child(
@@ -516,7 +527,7 @@ impl Workspace {
                         .text_sm()
                         .font_semibold()
                         .text_color(cx.theme().primary)
-                        .child("rustGhidra"),
+                        .child("RustGhidra"),
                 )
                 .children(menus)
                 .children(file.map(|file| {
@@ -527,7 +538,9 @@ impl Workspace {
                         .text_xs()
                         .text_color(cx.theme().muted_foreground)
                         .child(file)
-                })),
+                }))
+                .child(div().flex_1())
+                .children(self.render_update_button(cx)),
         )
     }
 
@@ -699,6 +712,7 @@ impl Workspace {
             .children(ida.then_some("Down"))
             .children(process)
             .child(div().flex_1())
+            .children(self.render_update_progress(cx))
             .children(session.job.as_ref().map(|job| {
                 let detail = job.progress.message.clone().unwrap_or_default();
                 let bar = Progress::new("job").w(px(140.));

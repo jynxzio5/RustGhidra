@@ -34,7 +34,7 @@ jobs:
             os: ubuntu-24.04
             sample: /usr/bin/whoami
     env:
-      PACKAGE: rustGhidra-0.1.${{ github.run_number }}-${{ matrix.name }}
+      PACKAGE: RustGhidra-0.1.${{ github.run_number }}-${{ matrix.name }}
     steps:
       - uses: actions/checkout@v7
 
@@ -88,8 +88,10 @@ jobs:
       - name: Test the packaged engine
         env:
           RUSTGHIDRA_SAMPLE: ${{ matrix.sample }}
-          RUSTGHIDRA_ENGINE: ${{ github.workspace }}/dist/rustGhidra-0.1.${{ github.run_number }}-${{ matrix.name }}/engine
-        run: cargo test --release --workspace --locked -- --ignored
+          RUSTGHIDRA_ENGINE: ${{ github.workspace }}/dist/RustGhidra/engine
+          RUSTGHIDRA_PACKAGE: ${{ github.workspace }}/dist/${{ env.PACKAGE }}
+        # GitHub does not answer everyone who asks from here, because many share an address.
+        run: cargo test --release --workspace --locked -- --ignored --skip github_has_a_version
 
       - name: Open the packaged app
         if: runner.os == 'Linux'
@@ -97,7 +99,7 @@ jobs:
           Xvfb :9 -screen 0 1600x1000x24 &
           sleep 2
           export DISPLAY=:9
-          "dist/$PACKAGE/rustghidra" > app.log 2>&1 &
+          dist/RustGhidra/rustghidra > app.log 2>&1 &
           app=$!
           sleep 25
           import -window root window.png || true
@@ -105,7 +107,7 @@ jobs:
           kill -0 "$app" || { echo "::error::The app did not stay open"; exit 1; }
           kill "$app"
           sudo apt-get install -y --no-install-recommends desktop-file-utils
-          XDG_DATA_HOME="$RUNNER_TEMP/a menu" "dist/$PACKAGE/add-to-menu.sh"
+          XDG_DATA_HOME="$RUNNER_TEMP/a menu" dist/RustGhidra/add-to-menu.sh
           desktop-file-validate "$RUNNER_TEMP/a menu/applications/rustghidra.desktop"
 
       - uses: actions/upload-artifact@v7
@@ -124,6 +126,7 @@ jobs:
           path: |
             dist/*.zip
             dist/*.tar.gz
+            dist/*.files.json
           compression-level: 0
           retention-days: 7
 
@@ -150,7 +153,10 @@ jobs:
           sha256sum * > SHA256SUMS.txt
           {
             printf '%s\n\n' "$CHANGES" | grep -v '^Co-Authored-By:' || true
-            echo 'Unpack the file for your system and start `rustghidra`. Java is included.'
+            # The app shows what is above the line to those who update.
+            printf -- '---\n\n'
+            echo 'Unpack the file for your system and start RustGhidra. Java is included.'
+            echo 'The app itself uses the files that end with `.files.json`, for updates.'
           } > ../notes.md
           gh release create "v$RUSTGHIDRA_VERSION" * --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
-            --title "rustGhidra $RUSTGHIDRA_VERSION" --notes-file ../notes.md
+            --title "RustGhidra $RUSTGHIDRA_VERSION" --notes-file ../notes.md

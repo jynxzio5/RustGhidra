@@ -2,7 +2,7 @@
 
 <img src="docs/logo.png" width="220" alt="">
 
-# rustGhidra
+# RustGhidra
 
 **The power of Ghidra in a fast native app, for you and for your AI agents.**
 
@@ -16,17 +16,23 @@
 
 </div>
 
-![A Windows program open in rustGhidra: functions, assembly and decompiled C](docs/screenshot.png)
+![A Windows program open in RustGhidra: functions, assembly and decompiled C](docs/screenshot.png)
 
-rustGhidra is a reverse engineering app for Windows and Linux. Open a program and read its assembly,
+RustGhidra is a reverse engineering app for Windows and Linux. Open a program and read its assembly,
 decompiled C, strings and references side by side. The window is written in Rust with
 [GPUI](https://gpui.rs), and the engine of Ghidra works behind it.
 
 ## Download
 
 Get the [latest version](https://github.com/jynxzio5/rustGhidra/releases/latest), unpack it and start
-`rustghidra`. Everything it needs is included. On Linux, `add-to-menu.sh` puts it in the applications
+RustGhidra. Everything it needs is included. On Linux, `add-to-menu.sh` puts it in the applications
 menu. Every push to `main` publishes a new version for Windows and Linux.
+
+RustGhidra updates itself. When there is a new version, a button in the title bar says so and shows
+what is new. It downloads only the files that have changed, usually less than a tenth of the whole
+app, while you go on working. Restart opens the new version with the same program. To find out, the
+app asks GitHub for the latest version at the start and every six hours. You can switch that off
+under Help. Versions up to 0.1.11 cannot do this yet, so replace them by hand once.
 
 ## What it does
 
@@ -61,10 +67,10 @@ menu. Every push to `main` publishes a new version for Windows and Linux.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/speed-dark.svg">
-  <img src="docs/speed-light.svg" alt="Seconds in Ghidra 12.2 and rustGhidra. Import: 17.6 and 6.0. Analysis: 131 and 81. All 4,817 functions: 45, with 6 that have no code, and 51. A 15 KB function: 7.4 and 2.6. A 67 KB function: fails after 162, and 4.4. A 74 KB function: not done after 300, and 16.1.">
+  <img src="docs/speed-light.svg" alt="Seconds in Ghidra 12.2 and RustGhidra. Import: 17.6 and 6.0. Analysis: 131 and 81. All 4,817 functions: 45, with 6 that have no code, and 51. A 15 KB function: 7.4 and 2.6. A 67 KB function: fails after 162, and 4.4. A 74 KB function: not done after 300, and 16.1.">
 </picture>
 
-On a 240 MB program, rustGhidra is about 3 times as fast as Ghidra 12.2 in the import and 1.6 times
+On a 240 MB program, RustGhidra is about 3 times as fast as Ghidra 12.2 in the import and 1.6 times
 in the analysis. Its decompiler is Ghidra's with [our changes](decompiler). It is faster in large
 functions, some of which the original never finishes, and it always gives the same result for the
 same function. Going through all 4,817 functions takes it a little longer, but it has code for all
@@ -77,7 +83,7 @@ On Windows 11 with 12 processor cores, on December 29, 2026, with an unchanged G
 could use 8 GB of memory. Import and analysis are the average of two rounds in which both took
 turns, and the rounds were less than a second apart. The decompiling was measured once. All
 functions were decompiled 8 at a time, in Ghidra with its default limit of 30 seconds for each.
-Single ones had 300. Ghidra worked on the last two at the same time, rustGhidra on one after the
+Single ones had 300. Ghidra worked on the last two at the same time, RustGhidra on one after the
 other. Other programs and computers give other numbers.
 
 </details>
@@ -111,8 +117,8 @@ itself. The window does not have to be open.
 | `run_script`, with `--scripts` | Write and run Ghidra scripts, for what the other tools cannot do |
 | `export_program` | Write all decompiled C to a folder, to read with ordinary file tools |
 
-Agents keep their work in their own projects, in `%LOCALAPPDATA%\rustGhidra\projects` on Windows and
-`~/.local/share/rustGhidra/projects` on Linux. Open one in the app to see what an agent found, or
+Agents keep their work in their own projects, in `%LOCALAPPDATA%\RustGhidra\projects` on Windows and
+`~/.local/share/RustGhidra/projects` on Linux. Open one in the app to see what an agent found, or
 give an agent the path of your own project. Only one of them can have a project open at a time. The
 server never changes the original program file, runs the program or opens a network port. Only a
 script could do that. The debugger is only in the window, where you start it yourself.
@@ -201,10 +207,10 @@ The keys C, U, P, D, A, O, *, H and those of the debugger are under [Shortcuts](
 they are the same in both styles. Ctrl+P, Ctrl+S, Ctrl+L and Ctrl+E open a list to choose from, and
 Shift with a function key opens the window.
 
-What an IDA user will miss: rustGhidra cannot open IDA databases and has no IDAPython. Its scripts
+What an IDA user will miss: RustGhidra cannot open IDA databases and has no IDAPython. Its scripts
 are those of [Ghidra](#scripts).
 
-rustGhidra has nothing to do with IDA or its maker, Hex-Rays, and contains nothing from them.
+RustGhidra has nothing to do with IDA or its maker, Hex-Rays, and contains nothing from them.
 
 ## Debugger
 
@@ -265,7 +271,7 @@ written for Ghidra work as they are, except those in Python and those that open 
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/jynxzio5/rustGhidra/pictures/languages-dark.svg">
-  <img src="https://raw.githubusercontent.com/jynxzio5/rustGhidra/pictures/languages-light.svg" alt="Squares for the lines of code in each part of rustGhidra, colored by language: Rust, Java or C++">
+  <img src="https://raw.githubusercontent.com/jynxzio5/rustGhidra/pictures/languages-light.svg" alt="Squares for the lines of code in each part of RustGhidra, colored by language: Rust, Java or C++">
 </picture>
 
 What you see and what agents talk to is Rust. The Java part gives Rust access to Ghidra's engine, and
@@ -294,6 +300,7 @@ in Ghidra's own tests.
 | `crates/mcp` | The server for AI agents |
 | `crates/engine` | Starts the analysis engine and gives Rust typed access to it |
 | `crates/debugger` | Runs and stops Windows programs, and reads their memory |
+| `crates/updater` | Finds, downloads and installs new versions |
 | `bridge` | The Java side of that connection |
 | `decompiler` | Our changes to Ghidra's decompiler: patches, and files of our own |
 | `scripts` | Prepares the engine, makes the packages and draws the pictures above |
@@ -303,6 +310,6 @@ small program and run `cargo test -- --ignored`.
 
 ## Credits and licence
 
-rustGhidra is under the [Apache License 2.0](LICENSE). Loading, analysis and decompiling are done by
+RustGhidra is under the [Apache License 2.0](LICENSE). Loading, analysis and decompiling are done by
 the engine of [Ghidra](https://github.com/NationalSecurityAgency/ghidra), which is under the same
 licence; see [NOTICE](NOTICE). This is an independent project, not made or endorsed by the NSA.

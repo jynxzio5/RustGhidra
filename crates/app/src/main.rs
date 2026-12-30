@@ -11,6 +11,7 @@ mod panels;
 mod scroller;
 mod session;
 mod settings;
+mod updates;
 mod views;
 mod workspace;
 
@@ -66,4 +67,5 @@ fn main() {
             .detach();
             cx.activate(true);
         });
+    updates::finish();
 }

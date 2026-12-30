@@ -526,7 +526,7 @@ pub fn search_dialog(session: Entity<Session>, what: Search, window: &mut Window
 pub fn about(engine: String, window: &mut Window, cx: &mut App) {
     let version = option_env!("RUSTGHIDRA_VERSION").unwrap_or("built from source");
     window.open_dialog(cx, move |dialog, _, _| {
-        dialog.title("rustGhidra").child(
+        dialog.title("RustGhidra").child(
             div()
                 .v_flex()
                 .gap_1()

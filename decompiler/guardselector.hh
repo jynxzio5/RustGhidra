@@ -1,4 +1,4 @@
-// Part of rustGhidra, under the Apache License 2.0.
+// Part of RustGhidra, under the Apache License 2.0.
 /// \file guardselector.hh
 /// \brief Leaves out INDIRECTs and MULTIEQUALs that make no difference, for large functions
 #ifndef __GUARDSELECTOR_HH__

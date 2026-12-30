@@ -31,7 +31,7 @@ impl Style {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Settings {
     pub style: Style,
@@ -39,6 +39,19 @@ pub struct Settings {
     pub light: bool,
     /// Whether the IDA style shows the bytes of each instruction.
     pub opcode_bytes: bool,
+    /// Whether to ask GitHub for a new version now and then.
+    pub check_for_updates: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            style: Style::default(),
+            light: false,
+            opcode_bytes: false,
+            check_for_updates: true,
+        }
+    }
 }
 
 impl Global for Settings {}
@@ -63,7 +76,7 @@ impl Settings {
 
 fn file() -> Option<PathBuf> {
     let folder = if cfg!(windows) {
-        PathBuf::from(env::var_os("APPDATA")?).join("rustGhidra")
+        PathBuf::from(env::var_os("APPDATA")?).join("RustGhidra")
     } else {
         env::var_os("XDG_CONFIG_HOME")
             .filter(|folder| !folder.is_empty())
@@ -90,5 +103,6 @@ mod tests {
         // One from an earlier version, which had less.
         let old = serde_json::from_str::<Settings>(r#"{"style":"ida"}"#).unwrap();
         assert_eq!((old.style, old.light), (Style::Ida, false));
+        assert!(old.check_for_updates);
     }
 }

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/app", "crates/debugger", "crates/engine", "crates/mcp"]
+members = ["crates/app", "crates/debugger", "crates/engine", "crates/mcp", "crates/updater"]
 
 [workspace.package]
 version = "0.1.0"
@@ -12,6 +12,7 @@ publish = false
 [workspace.dependencies]
 debugger = { path = "crates/debugger" }
 engine = { path = "crates/engine" }
+updater = { path = "crates/updater" }
 anyhow = "1"
 gpui = "0.3.0"
 gpui-component = { version = "1.2.0", features = ["tree-sitter-c", "tree-sitter-java"] }

@@ -14,8 +14,8 @@ fn windows_resources() {
     let version = version.unwrap_or_default();
     winresource::WindowsResource::new()
         .set_icon("icon/icon.ico")
-        .set("ProductName", "rustGhidra")
-        .set("FileDescription", "rustGhidra")
+        .set("ProductName", "RustGhidra")
+        .set("FileDescription", "RustGhidra")
         .set("ProductVersion", &version)
         .set("FileVersion", &version)
         .compile()

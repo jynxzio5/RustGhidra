@@ -1,4 +1,4 @@
-// Part of rustGhidra, under the Apache License 2.0.
+// Part of RustGhidra, under the Apache License 2.0.
 #include "guardselector.hh"
 #include "funcdata.hh"
 

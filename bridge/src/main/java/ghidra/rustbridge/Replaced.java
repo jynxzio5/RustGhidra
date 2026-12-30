@@ -16,6 +16,7 @@ import ghidra.program.model.util.StringPropertyMap;
  * when code is replaced. This keeps it in the program, to put it back together with the bytes.
  */
 final class Replaced {
+	/** Projects have this name in them, so it stays as it was before the app became RustGhidra. */
 	private static final String BEFORE = "rustGhidra.before";
 	private static final int MOST_BYTES = 1 << 16;
 

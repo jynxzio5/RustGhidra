@@ -801,7 +801,7 @@ impl Tools {
 impl ServerHandler for Tools {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-            .with_server_info(Implementation::new("rustghidra", VERSION).with_title("rustGhidra"))
+            .with_server_info(Implementation::new("rustghidra", VERSION).with_title("RustGhidra"))
             .with_instructions(INSTRUCTIONS)
     }
 }

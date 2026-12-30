@@ -265,7 +265,7 @@ impl Session {
         let info = self.request(method, place).await.map_err(|error| {
             if error.to_lowercase().contains("lock") {
                 format!(
-                    "{} is in use. Close it in rustGhidra or in the other agent first.",
+                    "{} is in use. Close it in RustGhidra or in the other agent first.",
                     project.display()
                 )
             } else {
@@ -358,7 +358,16 @@ fn own_projects() -> Outcome<PathBuf> {
             .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")))
     };
     folder
-        .map(|folder| folder.join("rustGhidra").join("projects"))
+        .map(|folder| {
+            // How the name was written up to version 0.1.11. Linux sees a difference.
+            let before = folder.join("rustGhidra");
+            let ours = if !cfg!(windows) && before.is_dir() {
+                before
+            } else {
+                folder.join("RustGhidra")
+            };
+            ours.join("projects")
+        })
         .ok_or_else(|| "Set RUSTGHIDRA_PROJECTS to a folder for projects".into())
 }
 
