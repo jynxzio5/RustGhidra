@@ -14,6 +14,7 @@ use super::dock_panel;
 use crate::{
     actions::{ImportFile, NewProject, OpenProgram, OpenProject},
     session::{Session, SessionEvent},
+    views::View,
 };
 
 pub struct ProjectPanel {
@@ -21,14 +22,11 @@ pub struct ProjectPanel {
     focus: FocusHandle,
 }
 
-dock_panel!(
-    ProjectPanel,
-    "project",
-    |this, cx| match &this.session.read(cx).project {
-        Some(project) => format!("Project: {}", project.name),
-        None => "Project".to_string(),
-    }
-);
+dock_panel!(ProjectPanel, "project", |this, cx| {
+    let project = this.session.read(cx).project.as_ref();
+    let title = project.map(|project| format!("Project: {}", project.name));
+    (View::Project, title.unwrap_or("Project".into()))
+});
 
 impl ProjectPanel {
     pub fn new(session: Entity<Session>, cx: &mut Context<Self>) -> Self {

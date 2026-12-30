@@ -1,5 +1,9 @@
 //! The main window: menus, toolbar, docked panels, status bar, and the dialogs they lead to.
 
+mod chrome;
+mod debugger;
+mod dialogs;
+
 use std::{
     cell::Cell,
     path::PathBuf,
@@ -8,40 +12,42 @@ use std::{
 };
 
 use engine::{
-    AnalysisOption, DataItem, ListingPage, LoadSpec, NumberAt, Patchable, RowKind, Script, TypeAt,
-    TypeSource,
+    AnalysisOption, DataItem, ListingPage, LoadSpec, NumberAt, Patchable, RowKind, Script,
+    Surroundings, TypeAt, TypeSource,
 };
 use gpui::{
     App, AppContext, ClipboardItem, Context, Entity, FocusHandle, Focusable, Image, ImageFormat,
     InteractiveElement, IntoElement, ParentElement, PathPromptOptions, Render, SharedString,
-    StatefulInteractiveElement, Styled, TaskExt, Window, div, img, prelude::FluentBuilder, px,
+    Styled, TaskExt, Window, div, prelude::FluentBuilder, px,
 };
 use gpui_component::{
-    ActiveTheme, Disableable, IconName, Sizable, StyledExt, TitleBar, WindowExt,
+    ActiveTheme, StyledExt, WindowExt,
     button::{Button, ButtonVariants},
-    checkbox::Checkbox,
     dialog::DialogFooter,
     dock::{
-        BasePanelView, DockArea, DockLayout, DockPlacement, DockSkin, PaneRef, Panel, PanelId,
-        panel_handle,
+        BasePanelView, DockArea, DockLayout, DockPlacement, DockSkin, InsertTarget, PaneRef, Panel,
+        PanelId, panel_handle,
     },
-    h_flex,
-    input::{Editor, EditorState, Input, InputEvent, InputState},
-    menu::DropdownMenu,
+    input::{InputEvent, InputState},
     notification::Notification,
-    progress::Progress,
 };
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 
 use crate::{
     actions::*,
+    palette,
     panels::{
-        Band, DecompilerPanel, GraphPanel, HexPanel, ListingPanel, OutputPanel, ProjectPanel,
-        TableKind, TablePanel, Target,
+        Band, CodePanel, DecompilerPanel, GraphPanel, HexPanel, ListingPanel, OutputPanel,
+        OverviewPanel, ProjectPanel, RegistersPanel, StackPanel, TableKind, TablePanel, Target,
+        thousands,
     },
-    session::{Direction, Level, NewName, Phase, Renamed, Session, SessionEvent, StartWith},
+    session::{Direction, Level, Phase, Session, SessionEvent, StartWith, Wanted},
     settings::{Settings, Style},
     views::View,
+};
+use dialogs::{
+    CodeEditor, NEW_SCRIPT, Question, analysis_dialog, choose, choose_loader, search_dialog,
+    split_arguments,
 };
 
 /// Twice as large as it is shown, for screens with a high resolution.
@@ -50,22 +56,39 @@ static LOGO: LazyLock<Arc<Image>> = LazyLock::new(|| {
     Arc::new(Image::from_bytes(ImageFormat::Png, file.to_vec()))
 });
 
+/// The part of our page that lists the shortcuts.
+const MANUAL: &str = "https://github.com/jynxzio5/rustGhidra#shortcuts";
+const LEFT_WIDTH: gpui::Pixels = px(330.);
+
 pub struct Workspace {
     session: Entity<Session>,
     focus: FocusHandle,
     dock: Entity<DockArea>,
+    skin: Rc<DockSkin>,
     views: [Shown; View::ALL.len()],
     band: Entity<Band>,
+    code: Entity<CodePanel>,
     decompiler: Entity<DecompilerPanel>,
+    hex: Entity<HexPanel>,
     references: Entity<TablePanel>,
     go_to: Entity<InputState>,
+    /// The view that had the keyboard last, even if a menu has it now.
+    last_view: View,
+    /// The same of a view of the code. What the menus offer is about its cursor.
+    last_code: FocusHandle,
+    /// The views that belong in the middle while nothing is being debugged.
+    in_middle: Vec<View>,
     /// Set once the user has said what to do with unsaved edits, so closing goes through.
     may_close: Rc<Cell<bool>>,
 }
 
+/// Takes a panel out of the dock.
+type Remove = Rc<dyn Fn(&mut DockArea, &mut Window, &mut Context<DockArea>)>;
+
 /// A view with what it takes to show it and to give it the keyboard.
 struct Shown {
     view: View,
+    remove: Remove,
     panel: Arc<dyn BasePanelView>,
     id: PanelId,
     focus: FocusHandle,
@@ -73,8 +96,12 @@ struct Shown {
 
 impl Shown {
     fn new<P: Panel>(view: View, panel: &Entity<P>, cx: &App) -> Self {
+        let entity = panel.clone();
         Self {
             view,
+            remove: Rc::new(move |dock, window, cx| {
+                dock.remove_panel(entity.clone(), window, cx);
+            }),
             // The handle is what lets the tab show the panel's own title.
             panel: panel_handle(panel.clone()),
             id: panel.entity_id().into(),
@@ -95,7 +122,15 @@ impl Workspace {
         let references =
             cx.new(|cx| TablePanel::new(TableKind::References, session.clone(), window, cx));
         let band = cx.new(|cx| Band::new(session.clone(), cx));
+        let code = cx.new(|cx| CodePanel::new(session.clone(), listing.clone(), graph.clone(), cx));
+        let overview = cx.new(|cx| OverviewPanel::new(graph.clone(), code.clone(), cx));
+        let registers = cx.new(|cx| RegistersPanel::new(session.clone(), cx));
+        let stack = cx.new(|cx| StackPanel::new(session.clone(), cx));
         let views = View::ALL.map(|view| match view {
+            View::Code => Shown::new(view, &code, cx),
+            View::Overview => Shown::new(view, &overview, cx),
+            View::Registers => Shown::new(view, &registers, cx),
+            View::Stack => Shown::new(view, &stack, cx),
             View::Listing => Shown::new(view, &listing, cx),
             View::Graph => Shown::new(view, &graph, cx),
             View::Decompiler => Shown::new(view, &decompiler, cx),
@@ -108,26 +143,25 @@ impl Workspace {
                 Shown::new(view, &table, cx)
             }
         });
-        let (dock, _skin) = DockSkin::dock_area("main", Some(1), window, cx);
+        let (dock, skin) = DockSkin::dock_area("main", Some(1), window, cx);
 
         let go_to = cx.new(|cx| InputState::new(window, cx).placeholder("Go to address or symbol"));
         cx.subscribe_in(&go_to, window, |this, input, event, window, cx| {
             if let InputEvent::PressEnter { .. } = event {
                 let text = input.read(cx).value().trim().to_string();
                 if !text.is_empty() {
-                    this.session
-                        .update(cx, |session, cx| session.go_to(text, cx));
                     input.update(cx, |input, cx| input.set_value("", window, cx));
-                    window.focus(&this.focus, cx);
-                    if Style::of(cx) == Style::Ida {
-                        this.show_code(window, cx);
-                    }
+                    this.jump(text, window, cx);
                 }
             }
         })
         .detach();
         cx.observe(&session, |_, _, cx| cx.notify()).detach();
         cx.subscribe_in(&session, window, Self::on_session_event)
+            .detach();
+        let debugging = session.read(cx).debugging.clone();
+        cx.observe(&debugging, |_, _, cx| cx.notify()).detach();
+        cx.subscribe_in(&debugging, window, Self::on_debug_event)
             .detach();
 
         let may_close = Rc::new(Cell::new(false));
@@ -146,85 +180,122 @@ impl Workspace {
             session,
             focus,
             dock,
+            skin,
             views,
             band,
             decompiler,
+            hex,
             references,
             go_to,
+            last_view: Self::assembly(cx),
+            last_code: Focusable::focus_handle(&code, cx),
+            code,
+            in_middle: Self::usual_views(cx),
             may_close,
         };
-        this.arrange(Style::of(cx), window, cx);
+        this.arrange(window, cx);
         this
     }
 
     //---- Views ------------------------------------------------------------------------------
 
-    /// Puts every view in the place that it has in a style.
-    fn arrange(&self, style: Style, window: &mut Window, cx: &mut Context<Self>) {
+    /// Puts every view in the place that it has in the style of the window, or while a program is
+    /// being debugged.
+    fn arrange(&self, window: &mut Window, cx: &mut Context<Self>) {
         use TableKind::*;
+        let style = Style::of(cx);
+        let session = self.session.read(cx);
+        let (open, debugging) = (
+            session.program.is_some(),
+            session.debugging.read(cx).is_on(),
+        );
         let tabs = |views: &[View]| {
             views.iter().fold(DockLayout::tabs(), |tabs, &view| {
                 tabs.panel_view(self.shown(view).panel.clone(), cx)
             })
         };
-        let (left, left_width, center, bottom, bottom_height) = match style {
-            Style::Standard => (
+        let below = [
+            View::Table(Strings),
+            View::Table(References),
+            View::Table(Found),
+            View::Table(Segments),
+            View::Table(Imports),
+            View::Table(Exports),
+            View::Bytes,
+            View::Table(Patches),
+            View::Table(Scripts),
+            View::Table(Breakpoints),
+            View::Output,
+        ];
+        let mut left = None;
+        let (center, bottom, bottom_height) = if debugging {
+            let mut views = self.in_middle.clone();
+            // These have their own places here.
+            views.retain(|view| ![View::Bytes, View::Table(Breakpoints)].contains(view));
+            let bottom = match style {
+                Style::Standard => below
+                    .iter()
+                    .rev()
+                    .filter(|v| **v != View::Bytes)
+                    .copied()
+                    .collect(),
+                Style::Ida => vec![View::Output],
+            };
+            let right = DockLayout::v_split()
+                .child(tabs(&[View::Registers]), None)
+                .child(
+                    tabs(
+                        &[Modules, Threads, Calls, Breakpoints].map(View::Table)
+                            [..if style == Style::Ida { 4 } else { 3 }],
+                    ),
+                    Some(window.viewport_size().height * 0.22),
+                );
+            let above = DockLayout::h_split()
+                .child(tabs(&views), None)
+                .child(right, Some(px(460.)));
+            let memory = DockLayout::h_split()
+                .child(tabs(&[View::Bytes]), None)
+                .child(tabs(&[View::Stack]), Some(px(460.)));
+            let center = DockLayout::v_split()
+                .child(above, None)
+                .child(memory, Some(px(230.)));
+            (center, tabs(&bottom), px(120.))
+        } else if style == Style::Ida {
+            // Without a program, there is only the project to do something with.
+            let lists =
+                tabs(&[View::Table(Functions), View::Project]).active_index(usize::from(!open));
+            left = Some(
+                DockLayout::v_split()
+                    .child(lists, None)
+                    .child(tabs(&[View::Overview]), Some(px(200.))),
+            );
+            let center = DockLayout::h_split().child(tabs(&self.in_middle), None);
+            (center, tabs(&[View::Output]), px(150.))
+        } else {
+            left = Some(
                 DockLayout::v_split()
                     .child(tabs(&[View::Project]), Some(px(240.)))
                     .child(tabs(&[Functions, Symbols, Types].map(View::Table)), None),
-                px(330.),
-                DockLayout::h_split()
-                    .child(tabs(&[View::Listing, View::Graph]), None)
-                    .child(tabs(&[View::Decompiler]), Some(px(560.))),
-                tabs(&[
-                    View::Table(Strings),
-                    View::Table(References),
-                    View::Table(Segments),
-                    View::Table(Imports),
-                    View::Table(Exports),
-                    View::Bytes,
-                    View::Table(Patches),
-                    View::Table(Scripts),
-                    View::Output,
-                ]),
-                px(230.),
-            ),
-            Style::Ida => (
-                DockLayout::v_split()
-                    .child(tabs(&[View::Table(Functions)]), None)
-                    .child(tabs(&[View::Project]), Some(px(170.))),
-                px(330.),
-                DockLayout::h_split().child(
-                    tabs(&[
-                        View::Listing,
-                        View::Graph,
-                        View::Decompiler,
-                        View::Bytes,
-                        View::Table(Types),
-                        View::Table(Strings),
-                        View::Table(Imports),
-                        View::Table(Exports),
-                        View::Table(Symbols),
-                        View::Table(Segments),
-                    ]),
-                    None,
-                ),
-                tabs(&[
-                    View::Output,
-                    View::Table(References),
-                    View::Table(Patches),
-                    View::Table(Scripts),
-                ]),
-                px(170.),
-            ),
+            );
+            let center = DockLayout::h_split()
+                .child(tabs(&[View::Listing, View::Graph]), None)
+                .child(tabs(&[View::Decompiler]), Some(px(560.)));
+            (center, tabs(&below), px(230.))
         };
         self.dock.update(cx, |dock, cx| {
             dock.set_center(center, window, cx);
-            dock.set_dock(DockPlacement::Left, left, window, cx);
-            dock.set_dock_size(DockPlacement::Left, left_width, window, cx);
+            match left {
+                Some(left) => {
+                    dock.set_dock(DockPlacement::Left, left, window, cx);
+                    dock.set_dock_size(DockPlacement::Left, LEFT_WIDTH, window, cx);
+                }
+                None => dock.remove_dock(DockPlacement::Left, window, cx),
+            }
             dock.set_dock(DockPlacement::Bottom, bottom, window, cx);
             dock.set_dock_size(DockPlacement::Bottom, bottom_height, window, cx);
         });
+        // IDA has its views closed until someone needs them.
+        self.skin.set_close_button_visible(style == Style::Ida, cx);
     }
 
     fn shown(&self, view: View) -> &Shown {
@@ -234,16 +305,81 @@ impl Workspace {
             .expect("every view is made at the start")
     }
 
-    /// Brings a view to the front, without the keyboard.
+    /// The views that are open in the middle of the window, from left to right.
+    fn open_in_center(&self, cx: &App) -> Vec<View> {
+        let dock = self.dock.read(cx);
+        let tree = dock.layout(DockPlacement::Center);
+        let panels: Vec<PanelId> = tree.map_or(Vec::new(), |tree| tree.panels().collect());
+        panels
+            .into_iter()
+            .filter_map(|id| Some(self.views.iter().find(|shown| shown.id == id)?.view))
+            .collect()
+    }
+
+    /// Where a view goes if it was closed.
+    fn home(view: View) -> (DockPlacement, gpui::Pixels) {
+        match view {
+            View::Project | View::Overview | View::Table(TableKind::Functions) => {
+                (DockPlacement::Left, LEFT_WIDTH)
+            }
+            View::Output => (DockPlacement::Bottom, px(150.)),
+            _ => (DockPlacement::Center, px(400.)),
+        }
+    }
+
+    /// Brings a view to the front, without the keyboard. Opens it if it is closed.
     fn reveal(&self, view: View, window: &mut Window, cx: &mut Context<Self>) {
-        let id = self.shown(view).id;
+        // The IDA style has text and graph in one view.
+        let view = match (Style::of(cx), view) {
+            (Style::Ida, View::Listing | View::Graph) => {
+                let as_graph = view == View::Graph;
+                self.code
+                    .update(cx, |code, cx| code.set_graph(as_graph, cx));
+                View::Code
+            }
+            (Style::Standard, View::Code) => View::Listing,
+            (Style::Standard, View::Overview) => View::Graph,
+            _ => view,
+        };
+        let shown = self.shown(view);
+        let (id, code) = (shown.id, self.shown(View::Code).id);
         self.dock.update(cx, |dock, cx| {
-            for side in [DockPlacement::Left, DockPlacement::Bottom] {
-                let has_it = dock
-                    .layout(side)
-                    .is_some_and(|tree| tree.find_panel_node(id).is_some());
-                if has_it && !dock.is_dock_open(side) {
-                    dock.toggle_dock(side, window, cx);
+            let place = [
+                DockPlacement::Center,
+                DockPlacement::Left,
+                DockPlacement::Bottom,
+            ]
+            .into_iter()
+            .find(|side| {
+                dock.layout(*side)
+                    .is_some_and(|tree| tree.find_panel_node(id).is_some())
+            });
+            match place {
+                Some(DockPlacement::Center) => {}
+                Some(side) if !dock.is_dock_open(side) => dock.toggle_dock(side, window, cx),
+                Some(_) => {}
+                None => {
+                    let (side, size) = Self::home(view);
+                    dock.add_panel_view(shown.panel.clone(), side, Some(size), window, cx);
+                    if view == View::Decompiler {
+                        // C code belongs next to the assembly that it is made of.
+                        let node = dock.layout(side).and_then(|tree| {
+                            let node = tree.find_panel_node(code)?;
+                            let PaneRef::Tabs { panels, .. } = tree.find_node(node)?.kind() else {
+                                return None;
+                            };
+                            let after = panels.iter().position(|panel| *panel == code)? + 1;
+                            Some((node, after))
+                        });
+                        if let Some((node, after)) = node {
+                            let target = InsertTarget::Tabs {
+                                node,
+                                ix: Some(after),
+                                activate: true,
+                            };
+                            dock.move_panel(id, target, window, cx);
+                        }
+                    }
                 }
             }
             dock.select_panel(id, window, cx);
@@ -252,7 +388,13 @@ impl Workspace {
 
     fn show(&self, view: View, window: &mut Window, cx: &mut Context<Self>) {
         self.reveal(view, window, cx);
-        window.focus(&self.shown(view).focus, cx);
+        let focus = match (Style::of(cx), view) {
+            (Style::Ida, View::Code | View::Listing | View::Graph) => {
+                Focusable::focus_handle(&self.code, cx)
+            }
+            _ => self.shown(view).focus.clone(),
+        };
+        window.focus(&focus, cx);
     }
 
     /// Whether a view is in front of the others in its place.
@@ -276,12 +418,20 @@ impl Workspace {
         found
     }
 
+    /// Assembly in the style of the window.
+    fn assembly(cx: &App) -> View {
+        match Style::of(cx) {
+            Style::Standard => View::Listing,
+            Style::Ida => View::Code,
+        }
+    }
+
     /// Shows the place of the cursor: in the view that has the code now, or else in the listing.
     fn show_code(&self, window: &mut Window, cx: &mut Context<Self>) {
         let now = View::CODE
             .into_iter()
             .find(|&view| self.is_in_front(view, cx));
-        self.show(now.unwrap_or(View::Listing), window, cx);
+        self.show(now.unwrap_or(Self::assembly(cx)), window, cx);
     }
 
     /// Switches between assembly and C code.
@@ -291,32 +441,85 @@ impl Workspace {
             .focus
             .contains_focused(window, cx);
         let view = if in_decompiler {
-            View::Listing
+            Self::assembly(cx)
         } else {
             View::Decompiler
         };
         self.show(view, window, cx);
     }
 
+    /// Closes the view that had the keyboard last. Only the IDA style opens them when needed.
+    fn close_view(&mut self, _: &CloseView, window: &mut Window, cx: &mut Context<Self>) {
+        if Style::of(cx) != Style::Ida {
+            return;
+        }
+        let remove = self.shown(self.last_view).remove.clone();
+        self.dock.update(cx, |dock, cx| remove(dock, window, cx));
+        let mut center = self.open_in_center(cx).into_iter();
+        if let Some(view) = center.find(|&view| self.is_in_front(view, cx)) {
+            self.show(view, window, cx);
+        }
+    }
+
     /// Changes between our own style and that of IDA, and remembers it.
     fn switch_style(&mut self, _: &SwitchStyle, window: &mut Window, cx: &mut Context<Self>) {
-        let style = match Style::of(cx) {
+        let mut settings = cx.global::<Settings>().clone();
+        settings.style = match settings.style {
             Style::Standard => Style::Ida,
             Style::Ida => Style::Standard,
         };
-        let settings = Settings { style };
+        bind_keys(settings.style, cx);
+        self.keep(settings, cx);
+        // What was open belongs to the other style.
+        self.in_middle = Self::usual_views(cx);
+        self.arrange(window, cx);
+        self.session.update(cx, |session, cx| session.use_style(cx));
+        cx.notify();
+    }
+
+    /// Uses other settings from now on.
+    fn keep(&self, settings: Settings, cx: &mut Context<Self>) {
         let saved = settings.save();
         cx.set_global(settings);
-        bind_keys(style, cx);
-        self.arrange(style, window, cx);
-        self.session.update(cx, |session, cx| {
-            session.use_style(cx);
-            if let Err(error) = saved {
+        if let Err(error) = saved {
+            self.session.update(cx, |session, cx| {
                 let text = format!("The setting is on until you quit. Not saved: {error}");
                 session.notice(Level::Error, text, cx);
-            }
-        });
-        cx.notify();
+            });
+        }
+    }
+
+    fn switch_light(&mut self, _: &SwitchLight, window: &mut Window, cx: &mut Context<Self>) {
+        let mut settings = cx.global::<Settings>().clone();
+        settings.light = !settings.light;
+        palette::apply(settings.light, cx);
+        self.keep(settings, cx);
+        window.refresh();
+    }
+
+    fn switch_opcode_bytes(
+        &mut self,
+        _: &SwitchOpcodeBytes,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut settings = cx.global::<Settings>().clone();
+        settings.opcode_bytes = !settings.opcode_bytes;
+        self.keep(settings, cx);
+        window.refresh();
+    }
+
+    fn usual_views(cx: &App) -> Vec<View> {
+        match Style::of(cx) {
+            Style::Standard => vec![View::Listing, View::Graph, View::Decompiler],
+            Style::Ida => vec![
+                View::Code,
+                View::Bytes,
+                View::Table(TableKind::Types),
+                View::Table(TableKind::Imports),
+                View::Table(TableKind::Exports),
+            ],
+        }
     }
 
     fn on_session_event(
@@ -328,6 +531,8 @@ impl Workspace {
     ) {
         match event {
             SessionEvent::Notice(level, text) => {
+                self.session
+                    .update(cx, |session, cx| session.print(text, cx));
                 let note = match level {
                     Level::Info => Notification::info(text.clone()),
                     Level::Error => Notification::error(text.clone()).autohide(false),
@@ -335,20 +540,34 @@ impl Workspace {
                 window.push_notification(note, cx);
             }
             SessionEvent::ProgramOpened => {
-                let analyzed = self
-                    .session
-                    .read(cx)
-                    .program
-                    .as_ref()
-                    .is_some_and(|info| info.analyzed);
+                let info = self.session.read(cx).program.clone();
+                let analyzed = info.as_ref().is_some_and(|info| info.analyzed);
+                if let Some(info) = info {
+                    let said = format!(
+                        "{} is open: {}, {}, {} functions, {} names",
+                        info.name,
+                        info.format.as_deref().unwrap_or("unknown format"),
+                        info.language,
+                        thousands(info.functions as u64),
+                        thousands(info.symbols as u64),
+                    );
+                    self.session
+                        .update(cx, |session, cx| session.print(&said, cx));
+                }
+                if Style::of(cx) == Style::Ida {
+                    self.reveal(View::Table(TableKind::Functions), window, cx);
+                }
+                self.show(Self::assembly(cx), window, cx);
                 if !analyzed {
                     self.choose_analysis(window, cx);
                 }
             }
+            SessionEvent::ShowCode => self.show_code(window, cx),
+            SessionEvent::Found => self.show(View::Table(TableKind::Found), window, cx),
             SessionEvent::LeftFunctions => {
                 // There is only room for one of them in the IDA style.
                 if Style::of(cx) == Style::Ida && self.is_in_front(View::Decompiler, cx) {
-                    self.show(View::Listing, window, cx);
+                    self.show(View::Code, window, cx);
                 }
             }
             _ => {}
@@ -983,13 +1202,183 @@ impl Workspace {
         else {
             return;
         };
+        if Style::of(cx) == Style::Ida {
+            let session = self.session.read(cx);
+            let shown = session.look(cx).address(&address);
+            let place = session.request::<Surroundings>("place", json!({ "address": address }));
+            cx.spawn_in(window, async move |this, cx| {
+                let name = place.await.map(|place| place.name).unwrap_or_default();
+                let title = format!(
+                    "xrefs to {}",
+                    if name.is_empty() { shown.into() } else { name }
+                );
+                this.update_in(cx, |this, window, cx| {
+                    this.choose_place(title, TableKind::References, Some(address), window, cx);
+                })
+            })
+            .detach_and_log_err(cx);
+            return;
+        }
         self.references
             .update(cx, |panel, cx| panel.show_references_to(address, cx));
         self.reveal(View::Table(TableKind::References), window, cx);
     }
 
+    /// Lets someone pick a place from a list in a dialog, and goes there.
+    fn choose_place(
+        &self,
+        title: impl Into<SharedString>,
+        kind: TableKind,
+        subject: Option<SharedString>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.session.read(cx).program.is_none() {
+            return;
+        }
+        let this = cx.weak_entity();
+        let session = self.session.clone();
+        let go = move |address, window: &mut Window, cx: &mut App| {
+            this.update(cx, |this, cx| {
+                this.session
+                    .update(cx, |session, cx| session.navigate(address, cx));
+                this.show_code(window, cx);
+            })
+            .ok();
+        };
+        choose(title.into(), kind, subject, session, window, cx, go);
+    }
+
+    fn choose_from(&mut self, from: &Choose, window: &mut Window, cx: &mut Context<Self>) {
+        let title = match from.0 {
+            TableKind::Functions => "Choose function to jump to",
+            TableKind::Segments => "Choose segment to jump to",
+            TableKind::Exports => "Choose an entry point",
+            _ => "Choose name",
+        };
+        self.choose_place(title, from.0, None, window, cx);
+    }
+
+    /// Asks where to go. The standard style has a field for it that is always there.
+    fn ask_where(&mut self, _: &GoTo, window: &mut Window, cx: &mut Context<Self>) {
+        if Style::of(cx) == Style::Standard {
+            self.go_to.update(cx, |input, cx| input.focus(window, cx));
+            return;
+        }
+        if self.session.read(cx).program.is_none() {
+            return;
+        }
+        let this = cx.weak_entity();
+        Question::new("Jump to address", String::new())
+            .hint("An address, a name, or a name and a distance such as sub_401000+12")
+            .then(window, cx, move |text, window, cx| {
+                this.update(cx, |this, cx| {
+                    if !text.is_empty() {
+                        this.jump(text, window, cx);
+                    }
+                })
+                .ok();
+            });
+    }
+
+    /// Goes to a place that someone has written down.
+    fn jump(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(memory) = self.memory_place(&text, cx) {
+            self.go_to_memory(&GoToMemory(memory), window, cx);
+            return;
+        }
+        self.session
+            .update(cx, |session, cx| session.go_to(text, cx));
+        self.show_code(window, cx);
+    }
+
+    fn find(&mut self, find: &Find, window: &mut Window, cx: &mut Context<Self>) {
+        if self.session.read(cx).program.is_some() {
+            search_dialog(self.session.clone(), find.0, window, cx);
+        }
+    }
+
+    fn find_next(&mut self, next: &FindNext, window: &mut Window, cx: &mut Context<Self>) {
+        if self.session.read(cx).program.is_none() {
+            return;
+        }
+        let last = self.session.read(cx).last_search(next.0).cloned();
+        let wanted = match (last, next.0) {
+            (Some(last), _) => last,
+            (None, Some(what @ (Search::Code | Search::Data | Search::Unexplored))) => {
+                Wanted::next(what)
+            }
+            // Nobody has said yet what to look for.
+            (None, what) => {
+                let what = what.unwrap_or(Search::Text);
+                return search_dialog(self.session.clone(), what, window, cx);
+            }
+        };
+        self.session
+            .update(cx, |session, cx| session.find_next(wanted, cx));
+    }
+
+    //---- Saying what bytes are --------------------------------------------------------------
+
+    /// Changes what is at the cursor. With a title, it is a job that can take a while.
+    fn change(
+        &self,
+        job: Option<&'static str>,
+        method: &'static str,
+        params: Value,
+        cx: &mut Context<Self>,
+    ) {
+        self.session
+            .update(cx, |session, cx| session.change(job, method, params, cx));
+    }
+
+    fn make_array(&mut self, _: &MakeArray, window: &mut Window, cx: &mut Context<Self>) {
+        if self.session.read(cx).program.is_none() {
+            return;
+        }
+        let this = cx.weak_entity();
+        Question::new("Convert to array", "2".to_string())
+            .hint("How many elements like the one at the cursor")
+            .then(window, cx, move |text, _, cx| {
+                this.update(cx, |this, cx| match text.parse::<u32>() {
+                    Ok(count) => this.change(None, "array.make", json!({ "count": count }), cx),
+                    Err(_) => this.session.update(cx, |session, cx| {
+                        let text = format!("{text} is not a number of elements");
+                        session.notice(Level::Error, text, cx);
+                    }),
+                })
+                .ok();
+            });
+    }
+
+    /// Writes the number at the cursor in another way.
+    fn write_number(&mut self, way: &WriteNumber, window: &mut Window, cx: &mut Context<Self>) {
+        let decompiler = self.decompiler.read(cx);
+        if !decompiler.focus_handle(cx).contains_focused(window, cx) {
+            self.change(None, "number.format", json!({ "format": way.0 }), cx);
+            return;
+        }
+        match decompiler.target() {
+            Some(Target::Number(place)) => {
+                let mut params = json!(place);
+                params["format"] = way.0.into();
+                self.session
+                    .update(cx, |s, cx| s.edit("number.write", params, cx));
+            }
+            _ => self.session.update(cx, |session, cx| {
+                session.notice(Level::Info, "Click a number in the C code first", cx);
+            }),
+        }
+    }
+
     /// Switches between the listing and the graph, like the space bar in other tools.
     fn toggle_graph(&mut self, _: &ToggleGraph, window: &mut Window, cx: &mut Context<Self>) {
+        if Style::of(cx) == Style::Ida {
+            let now = self.code.read(cx).shows_graph();
+            let view = if now { View::Listing } else { View::Graph };
+            self.show(view, window, cx);
+            return;
+        }
         let in_graph = self.shown(View::Graph).focus.contains_focused(window, cx);
         let view = if in_graph { View::Listing } else { View::Graph };
         self.show(view, window, cx);
@@ -999,203 +1388,6 @@ impl Workspace {
         if let Some(address) = self.session.read(cx).cursor() {
             cx.write_to_clipboard(ClipboardItem::new_string(address.to_string()));
         }
-    }
-
-    //---- Drawing ----------------------------------------------------------------------------
-
-    fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let session = self.session.read(cx);
-        let idle = session.is_idle();
-        let has_project = session.project.is_some();
-        let has_program = session.program.is_some();
-        let edit = session.edit.clone();
-        let (can_back, can_forward) = (
-            session.can_go(Direction::Back),
-            session.can_go(Direction::Forward),
-        );
-        let style = Style::of(cx);
-        let menu_button = |name: &'static str| Button::new(name).label(name).ghost().xsmall();
-        let undo_label = labelled("Undo", edit.undo_name.as_deref());
-        let redo_label = labelled("Redo", edit.redo_name.as_deref());
-
-        TitleBar::new().child(
-            h_flex()
-                .gap_1()
-                .child(img(LOGO.clone()).size(px(20.)))
-                .child(
-                    div()
-                        .pl_1()
-                        .pr_3()
-                        .text_sm()
-                        .font_semibold()
-                        .text_color(cx.theme().primary)
-                        .child("rustGhidra"),
-                )
-                .child(menu_button("File").dropdown_menu(move |menu, _, _| {
-                    menu.menu_with_enable("New project…", Box::new(NewProject), idle)
-                        .menu_with_enable("Open project…", Box::new(OpenProject), idle)
-                        .separator()
-                        .menu_with_enable("Import file…", Box::new(ImportFile), idle && has_project)
-                        .menu_with_enable("Save", Box::new(Save), idle && edit.changed)
-                        .menu_with_enable(
-                            "Save patched file…",
-                            Box::new(SavePatchedFile),
-                            idle && has_program,
-                        )
-                        .separator()
-                        .menu("Quit", Box::new(Quit))
-                }))
-                .child(menu_button("Edit").dropdown_menu(move |menu, _, _| {
-                    menu.menu_with_enable(undo_label.clone(), Box::new(Undo), edit.can_undo)
-                        .menu_with_enable(redo_label.clone(), Box::new(Redo), edit.can_redo)
-                        .separator()
-                        .menu_with_enable("Rename or add label…", Box::new(Rename), has_program)
-                        .menu_with_enable("Edit comment…", Box::new(EditComment), has_program)
-                        .menu_with_enable("Set type or signature…", Box::new(SetType), has_program)
-                        .separator()
-                        .menu_with_enable("New type…", Box::new(NewType), has_program)
-                        .separator()
-                        .menu_with_enable("Patch instruction…", Box::new(PatchCode), has_program)
-                        .menu_with_enable("Patch bytes…", Box::new(PatchBytes), has_program)
-                }))
-                .child(menu_button("Navigate").dropdown_menu(move |menu, _, _| {
-                    menu.menu_with_enable("Go to…", Box::new(GoTo), has_program)
-                        .menu_with_enable("Back", Box::new(GoBack), can_back)
-                        .menu_with_enable("Forward", Box::new(GoForward), can_forward)
-                        .separator()
-                        .menu_with_enable("Show references", Box::new(ShowReferences), has_program)
-                        .menu_with_enable("Assembly or graph", Box::new(ToggleGraph), has_program)
-                }))
-                .child(menu_button("View").dropdown_menu(move |menu, _, _| {
-                    let menu = menu
-                        .menu_with_check("IDA style", style == Style::Ida, Box::new(SwitchStyle))
-                        .separator();
-                    View::ALL.into_iter().fold(menu, |menu, view| {
-                        menu.menu(view.title(style), Box::new(Show(view)))
-                    })
-                }))
-                .child(menu_button("Analysis").dropdown_menu(move |menu, _, _| {
-                    menu.menu_with_enable("Analyze…", Box::new(Analyze), idle && has_program)
-                        .menu_with_enable(
-                            "Recover C++ classes",
-                            Box::new(RecoverClasses),
-                            idle && has_program,
-                        )
-                        .menu_with_enable("Stop current job", Box::new(CancelJob), !idle)
-                })),
-        )
-    }
-
-    fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let session = self.session.read(cx);
-        let (back, forward) = match Style::of(cx) {
-            Style::Standard => ("Back (Alt+Left)", "Forward (Alt+Right)"),
-            Style::Ida => ("Back (Esc)", "Forward (Ctrl+Enter)"),
-        };
-        let button = |id: &'static str, icon: IconName, tip: &'static str| {
-            Button::new(id).icon(icon).ghost().small().tooltip(tip)
-        };
-        h_flex()
-            .px_2()
-            .py_1()
-            .gap_1()
-            .border_b_1()
-            .border_color(cx.theme().border)
-            .child(
-                button("back", IconName::ArrowLeft, back)
-                    .disabled(!session.can_go(Direction::Back))
-                    .on_click(|_, window, cx| window.dispatch_action(Box::new(GoBack), cx)),
-            )
-            .child(
-                button("forward", IconName::ArrowRight, forward)
-                    .disabled(!session.can_go(Direction::Forward))
-                    .on_click(|_, window, cx| window.dispatch_action(Box::new(GoForward), cx)),
-            )
-            .child(div().w(px(320.)).child(Input::new(&self.go_to).small()))
-            .child(div().flex_1())
-            .children(session.program.as_ref().map(|program| {
-                div()
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(format!(
-                        "{}{}  ·  {}  ·  {}",
-                        program.name,
-                        if session.edit.changed {
-                            " (unsaved)"
-                        } else {
-                            ""
-                        },
-                        program.language,
-                        program.format.as_deref().unwrap_or("unknown format"),
-                    ))
-            }))
-    }
-
-    fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let session = self.session.read(cx);
-        let theme = cx.theme();
-        let (text, color) = match &session.phase {
-            Phase::Starting => ("Starting the engine…".into(), theme.muted_foreground),
-            Phase::Ready(info) => (
-                format!("Engine {} ready", info.version).into(),
-                theme.muted_foreground,
-            ),
-            Phase::Failed(reason) => (reason.clone(), theme.danger),
-        };
-        h_flex()
-            .h(px(26.))
-            .px_3()
-            .gap_3()
-            .text_xs()
-            .bg(theme.status_bar)
-            .border_t_1()
-            .border_color(theme.status_bar_border)
-            .child(div().text_color(color).child(text))
-            .child(div().flex_1())
-            .children(session.job.as_ref().map(|job| {
-                let detail = job.progress.message.clone().unwrap_or_default();
-                let bar = Progress::new("job").w(px(140.));
-                h_flex()
-                    .gap_2()
-                    .child(job.title.clone())
-                    .child(
-                        div()
-                            .max_w(px(420.))
-                            .truncate()
-                            .text_color(theme.muted_foreground)
-                            .child(detail),
-                    )
-                    .child(match job.progress.fraction() {
-                        Some(fraction) => bar.value(fraction * 100.),
-                        None => bar.loading(true),
-                    })
-                    .child(
-                        Button::new("stop")
-                            .xsmall()
-                            .ghost()
-                            .label(if job.cancelling {
-                                "Stopping…"
-                            } else {
-                                "Stop"
-                            })
-                            .disabled(job.cancelling)
-                            .on_click(|_, window, cx| {
-                                window.dispatch_action(Box::new(CancelJob), cx);
-                            }),
-                    )
-            }))
-            .children(
-                session
-                    .cursor()
-                    .map(|address| session.look(cx).address(address)),
-            )
-    }
-}
-
-fn labelled(verb: &str, name: Option<&str>) -> SharedString {
-    match name {
-        Some(name) if !name.is_empty() => format!("{verb} {}", name.to_lowercase()).into(),
-        _ => verb.to_string().into(),
     }
 }
 
@@ -1210,417 +1402,18 @@ fn prompt_for_file(prompt: &'static str, cx: &App) -> ChosenPaths {
     })
 }
 
-/// A line of text to change.
-struct Question {
-    title: SharedString,
-    now: String,
-    hint: Option<SharedString>,
-}
-
-/// Where a dialog is with sending its answer to the engine.
-#[derive(Default)]
-struct Sending {
-    busy: bool,
-    problem: Option<SharedString>,
-}
-
-impl Question {
-    fn new(title: impl Into<SharedString>, now: String) -> Self {
-        Self {
-            title: title.into(),
-            now,
-            hint: None,
-        }
-    }
-
-    fn hint(mut self, hint: impl Into<SharedString>) -> Self {
-        self.hint = Some(hint.into());
-        self
-    }
-
-    /// Shows the question. Enter sends the request that `request` makes of the answer.
-    fn ask(
-        self,
-        session: Entity<Session>,
-        window: &mut Window,
-        cx: &mut App,
-        request: impl Fn(String) -> (&'static str, Value) + 'static,
-    ) {
-        let now = self.now.clone();
-        self.show(window, cx, move |text, sending, window, cx| {
-            if text == now {
-                window.close_dialog(cx);
-            } else {
-                let (method, params) = request(text);
-                send(&session, sending, method, params, window, cx);
-            }
-        });
-    }
-
-    /// Shows the question, and goes on with any answer.
-    fn then(
-        self,
-        window: &mut Window,
-        cx: &mut App,
-        next: impl Fn(String, &mut Window, &mut App) + 'static,
-    ) {
-        self.show(window, cx, move |text, _, window, cx| {
-            window.close_dialog(cx);
-            next(text, window, cx);
-        });
-    }
-
-    fn show(
-        self,
-        window: &mut Window,
-        cx: &mut App,
-        answer: impl Fn(String, &Entity<Sending>, &mut Window, &mut App) + 'static,
-    ) {
-        let input = cx.new(|cx| InputState::new(window, cx).default_value(self.now.clone()));
-        let sending = cx.new(|_| Sending::default());
-        let first_time = Cell::new(true);
-        let answer = Rc::new(answer);
-        window.open_dialog(cx, move |dialog, window, cx| {
-            if first_time.replace(false) {
-                input.update(cx, |input, cx| {
-                    input.focus(window, cx);
-                    input.select_all(window, cx);
-                });
-            }
-            let submit = {
-                let (input, sending, answer) = (input.clone(), sending.clone(), answer.clone());
-                move |window: &mut Window, cx: &mut App| {
-                    let text = input.read(cx).value().trim().to_string();
-                    answer(text, &sending, window, cx);
-                }
-            };
-            let on_enter = submit.clone();
-            dialog
-                .title(self.title.clone())
-                .child(
-                    div()
-                        .v_flex()
-                        .gap_2()
-                        .child(Input::new(&input))
-                        .children(self.hint.clone().map(|hint| small_print(hint, cx)))
-                        .children(problem(&sending, cx)),
-                )
-                .on_ok(move |_, window, cx| {
-                    on_enter(window, cx);
-                    // It closes when the answer has been accepted.
-                    false
-                })
-                .footer(dialog_buttons("OK", &sending, cx, submit))
-        });
-    }
-}
-
-fn small_print(text: impl Into<SharedString>, cx: &App) -> impl IntoElement {
-    div()
-        .text_xs()
-        .text_color(cx.theme().muted_foreground)
-        .child(text.into())
-}
-
-/// Splits at spaces, except inside double quotes.
-fn split_arguments(text: &str) -> Vec<String> {
-    let mut arguments = Vec::new();
-    let mut current: Option<String> = None;
-    let mut quoted = false;
-    for c in text.chars() {
-        match c {
-            '"' => {
-                quoted = !quoted;
-                current.get_or_insert_default();
-            }
-            c if c.is_whitespace() && !quoted => arguments.extend(current.take()),
-            c => current.get_or_insert_default().push(c),
-        }
-    }
-    arguments.extend(current);
-    arguments
-}
-
-/// Sends a change to the engine. The dialog closes if it is accepted. If not, it says why and keeps
-/// what was written, so it can be corrected.
-fn send(
-    session: &Entity<Session>,
-    sending: &Entity<Sending>,
-    method: &'static str,
-    params: Value,
-    window: &mut Window,
-    cx: &mut App,
-) {
-    if sending.read(cx).busy {
-        return;
-    }
-    let renamed = new_name(&params);
-    let answer = session.read(cx).request::<Value>(method, params);
-    sending.update(cx, |sending, _| {
-        *sending = Sending {
-            busy: true,
-            problem: None,
-        };
-    });
-    window.refresh();
-    let (session, sending) = (session.clone(), sending.downgrade());
-    window
-        .spawn(cx, async move |cx| {
-            let answer = answer.await;
-            cx.update(|window, cx| {
-                let problem = match answer {
-                    Ok(done) => {
-                        if let Some(renamed) = renamed {
-                            session.update(cx, |_, cx| cx.emit(SessionEvent::Renamed(renamed)));
-                        }
-                        if let Some(message) = done["message"].as_str() {
-                            let message = message.to_string();
-                            session.update(cx, |s, cx| s.notice(Level::Info, message, cx));
-                        }
-                        // The dialog may have been cancelled in the meantime.
-                        if sending.upgrade().is_some() {
-                            window.close_dialog(cx);
-                        }
-                        None
-                    }
-                    Err(error) => Some(SharedString::from(error.to_string())),
-                };
-                let shown = sending.update(cx, |sending, _| {
-                    *sending = Sending {
-                        busy: false,
-                        problem: problem.clone(),
-                    };
-                });
-                if let (Err(_), Some(problem)) = (shown, problem) {
-                    session.update(cx, |s, cx| s.notice(Level::Error, problem, cx));
-                }
-                window.refresh();
-            })
-        })
-        .detach_and_log_err(cx);
-}
-
-/// The new name that a change gives to something in the decompiled code.
-fn new_name(params: &Value) -> Option<NewName> {
-    let text = |key: &str| Some(params[key].as_str()?.to_string());
-    let (was, what) = match (text("variable"), text("was")) {
-        (Some(was), _) => (was, Renamed::VariableOf(text("function")?)),
-        (None, was) => (was?, Renamed::At(text("address")?)),
-    };
-    let name = text("name").filter(|name| !name.is_empty())?;
-    Some(NewName { was, name, what })
-}
-
-fn problem(sending: &Entity<Sending>, cx: &App) -> Option<impl IntoElement> {
-    let problem = sending.read(cx).problem.clone()?;
-    Some(div().text_sm().text_color(cx.theme().danger).child(problem))
-}
-
-fn dialog_buttons(
-    accept: &'static str,
-    sending: &Entity<Sending>,
-    cx: &App,
-    submit: impl Fn(&mut Window, &mut App) + 'static,
-) -> DialogFooter {
-    let busy = sending.read(cx).busy;
-    DialogFooter::new()
-        .child(
-            Button::new("cancel")
-                .label("Cancel")
-                .on_click(|_, window, cx| window.close_dialog(cx)),
-        )
-        .child(
-            Button::new("accept")
-                .primary()
-                .label(if busy { "Working…" } else { accept })
-                .disabled(busy)
-                .on_click(move |_, window, cx| submit(window, cx)),
-        )
-}
-
-const NEW_SCRIPT: &str = "\
-// What the script does, for the list of scripts.
-//@category Mine
-
-import ghidra.app.script.GhidraScript;
-import ghidra.program.model.listing.Function;
-
-public class MyScript extends GhidraScript {
-    @Override
-    public void run() throws Exception {
-        for (Function function : currentProgram.getFunctionManager().getFunctions(true)) {
-            monitor.checkCancelled();
-            println(function.getEntryPoint() + \" \" + function.getName());
-        }
-    }
-}
-";
-
-/// A dialog to write code in. Saving sends it to the engine as `source`, next to `params`.
-struct CodeEditor {
-    title: SharedString,
-    hint: Option<&'static str>,
-    language: &'static str,
-    source: String,
-    method: &'static str,
-    params: Value,
-}
-
-impl CodeEditor {
-    fn open(self, session: Entity<Session>, window: &mut Window, cx: &mut App) {
-        let editor = cx.new(|cx| {
-            EditorState::new(window, cx)
-                .language(self.language)
-                .default_value(self.source)
-        });
-        let sending = cx.new(|_| Sending::default());
-        let first_time = Cell::new(true);
-        window.open_dialog(cx, move |dialog, window, cx| {
-            if first_time.replace(false) {
-                editor.update(cx, |editor, cx| editor.focus(window, cx));
-            }
-            let save = {
-                let (session, editor, sending) = (session.clone(), editor.clone(), sending.clone());
-                let (method, params) = (self.method, self.params.clone());
-                move |window: &mut Window, cx: &mut App| {
-                    let mut params = params.clone();
-                    params["source"] = json!(editor.read(cx).value().to_string());
-                    send(&session, &sending, method, params, window, cx);
-                }
-            };
-            dialog
-                .title(self.title.clone())
-                .w(px(860.))
-                .overlay_closable(false)
-                .child(
-                    div()
-                        .v_flex()
-                        .gap_2()
-                        .child(Editor::new(&editor).h(px(460.)))
-                        .children(self.hint.map(|hint| small_print(hint, cx)))
-                        .children(problem(&sending, cx)),
-                )
-                .footer(dialog_buttons("Save", &sending, cx, save))
-        });
-    }
-}
-
-/// Lists every way to load a file when the engine does not recognize its format.
-fn choose_loader(
-    session: Entity<Session>,
-    file: String,
-    specs: Vec<LoadSpec>,
-    save: bool,
-    window: &mut Window,
-    cx: &mut App,
-) {
-    if specs.is_empty() {
-        session.update(cx, |session, cx| {
-            session.notice(Level::Error, "No loader can read this file", cx);
-        });
-        return;
-    }
-    let specs = Rc::new(specs);
-    window.open_dialog(cx, move |dialog, _, cx| {
-        let choices = specs.iter().enumerate().map(|(index, spec)| {
-            let (session, file, spec) = (session.clone(), file.clone(), spec.clone());
-            let label = format!(
-                "{}  {}  {}",
-                spec.loader,
-                spec.language.as_deref().unwrap_or_default(),
-                spec.compiler.as_deref().unwrap_or_default()
-            );
-            div()
-                .id(("spec", index))
-                .px_2()
-                .py_1()
-                .cursor_pointer()
-                .hover(|style| style.bg(cx.theme().table_hover))
-                .child(label)
-                .on_click(move |_, window, cx| {
-                    window.close_dialog(cx);
-                    let (file, spec) = (file.clone(), spec.clone());
-                    session.update(cx, |session, cx| session.import(file, Some(spec), save, cx));
-                })
-        });
-        dialog
-            .title("Choose how to load this file")
-            .w(px(640.))
-            .child(
-                div()
-                    .id("specs")
-                    .max_h(px(420.))
-                    .overflow_y_scroll()
-                    .text_sm()
-                    .children(choices),
-            )
-    });
-}
-
-fn analysis_dialog(
-    session: Entity<Session>,
-    options: Vec<AnalysisOption>,
-    window: &mut Window,
-    cx: &mut App,
-) {
-    let enabled: Rc<Vec<Cell<bool>>> = Rc::new(
-        options
-            .iter()
-            .map(|option| Cell::new(option.enabled))
-            .collect(),
-    );
-    let options = Rc::new(options);
-    window.open_dialog(cx, move |dialog, _, _| {
-        let boxes = options.iter().enumerate().map(|(index, option)| {
-            let enabled = enabled.clone();
-            Checkbox::new(("analyzer", index))
-                .label(option.name.clone())
-                .checked(enabled[index].get())
-                .when_some(option.description.clone(), |checkbox, text| {
-                    checkbox.tooltip(text)
-                })
-                .on_change(move |checked, window, _| {
-                    enabled[index].set(*checked);
-                    window.refresh();
-                })
-        });
-        let (session, options, enabled) = (session.clone(), options.clone(), enabled.clone());
-        dialog
-            .title("Analyze this program?")
-            .w(px(560.))
-            .child(
-                div()
-                    .id("analyzers")
-                    .v_flex()
-                    .gap_1()
-                    .max_h(px(440.))
-                    .overflow_y_scroll()
-                    .children(boxes),
-            )
-            .footer(
-                DialogFooter::new()
-                    .child(
-                        Button::new("later")
-                            .label("Not now")
-                            .on_click(|_, window, cx| window.close_dialog(cx)),
-                    )
-                    .child(Button::new("analyze").primary().label("Analyze").on_click(
-                        move |_, window, cx| {
-                            window.close_dialog(cx);
-                            let chosen: Map<String, Value> = options
-                                .iter()
-                                .zip(enabled.iter())
-                                .map(|(option, on)| (option.name.clone(), on.get().into()))
-                                .collect();
-                            session.update(cx, |s, cx| s.analyze(chosen.into(), cx));
-                        },
-                    )),
-            )
-    });
-}
-
 impl Render for Workspace {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let style = Style::of(cx);
+        let focused = self.views.iter().find(|shown| {
+            shown.view.is_in(style) && shown.panel.focus_handle(cx).contains_focused(window, cx)
+        });
+        if let Some(shown) = focused {
+            self.last_view = shown.view;
+            if View::CODE.contains(&shown.view) {
+                self.last_code = shown.panel.focus_handle(cx);
+            }
+        }
         div()
             .id("workspace")
             .track_focus(&self.focus)
@@ -1693,9 +1486,59 @@ impl Render for Workspace {
                 this.session
                     .update(cx, |session, cx| session.go(Direction::Forward, cx));
             }))
-            .on_action(cx.listener(|this, _: &GoTo, window, cx| {
-                this.go_to.update(cx, |input, cx| input.focus(window, cx));
+            .on_action(cx.listener(Self::ask_where))
+            .on_action(cx.listener(|this, _: &ShowAbout, window, cx| {
+                let engine = match &this.session.read(cx).phase {
+                    Phase::Ready(info) => info.version.clone(),
+                    _ => "not started".into(),
+                };
+                dialogs::about(engine, window, cx);
             }))
+            .on_action(|_: &ShowManual, _, cx| cx.open_url(MANUAL))
+            .on_action(cx.listener(Self::choose_from))
+            .on_action(cx.listener(Self::find))
+            .on_action(cx.listener(Self::find_next))
+            .on_action(cx.listener(Self::switch_light))
+            .on_action(cx.listener(Self::switch_opcode_bytes))
+            .on_action(cx.listener(Self::close_view))
+            .on_action(cx.listener(|this, _: &ResetDesktop, window, cx| {
+                this.in_middle = Self::usual_views(cx);
+                this.arrange(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &MakeCode, _, cx| {
+                this.change(Some("Making code"), "code.make", json!({}), cx);
+            }))
+            .on_action(cx.listener(|this, _: &MakeFunction, _, cx| {
+                this.change(Some("Making a function"), "function.make", json!({}), cx);
+            }))
+            .on_action(cx.listener(|this, _: &Undefine, _, cx| {
+                this.change(None, "code.undefine", json!({}), cx);
+            }))
+            .on_action(cx.listener(|this, _: &DeleteFunction, _, cx| {
+                this.change(None, "function.delete", json!({}), cx);
+            }))
+            .on_action(cx.listener(|this, data: &MakeData, _, cx| {
+                let params = data.0.map_or(json!({}), |size| json!({ "size": size }));
+                this.change(None, "data.make", params, cx);
+            }))
+            .on_action(cx.listener(|this, _: &MakeString, _, cx| {
+                this.change(None, "string.make", json!({}), cx);
+            }))
+            .on_action(cx.listener(Self::make_array))
+            .on_action(cx.listener(Self::write_number))
+            .on_action(cx.listener(Self::toggle_breakpoint))
+            .on_action(cx.listener(Self::start_or_continue))
+            .on_action(cx.listener(Self::attach))
+            .on_action(cx.listener(Self::pause))
+            .on_action(cx.listener(Self::terminate))
+            .on_action(cx.listener(Self::detach))
+            .on_action(cx.listener(Self::step_into))
+            .on_action(cx.listener(Self::step_over))
+            .on_action(cx.listener(Self::step_out))
+            .on_action(cx.listener(Self::run_to_cursor))
+            .on_action(cx.listener(Self::show_instruction))
+            .on_action(cx.listener(Self::go_to_memory))
+            .on_action(cx.listener(Self::change_register))
             .child(self.render_title_bar(cx))
             .child(self.render_toolbar(cx))
             .when(Style::of(cx) == Style::Ida, |window| {
@@ -1703,21 +1546,5 @@ impl Render for Workspace {
             })
             .child(div().flex_1().min_h_0().child(self.dock.clone()))
             .child(self.render_status_bar(cx))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn quotes_keep_an_argument_together() {
-        assert_eq!(split_arguments("  one two "), ["one", "two"]);
-        assert_eq!(
-            split_arguments(r#"0x10 "two words" """#),
-            ["0x10", "two words", ""]
-        );
-        assert_eq!(split_arguments(r#"C:\a\"b c".txt"#), [r"C:\a\b c.txt"]);
-        assert!(split_arguments("  ").is_empty());
     }
 }

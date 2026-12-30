@@ -126,6 +126,7 @@ def grid(picture: Picture, y: float, parts: list[tuple[str, str, int]], lines: i
 def languages(folder: Path) -> None:
     ours = [
         ("Window", "Rust", code_in("crates/app", ".rs")),
+        ("Debugger", "Rust", code_in("crates/debugger", ".rs")),
         ("Agent server", "Rust", code_in("crates/mcp", ".rs")),
         ("Engine link", "Rust", code_in("crates/engine", ".rs")),
         ("Bridge to the engine", "Java", code_in("bridge", ".java")),

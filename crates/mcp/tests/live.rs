@@ -294,6 +294,15 @@ fn an_agent_can_study_and_improve_a_program() {
     );
     assert!(agent.call("edit", json!({})).is_err());
 
+    // Taken apart and made again in one call.
+    let here = json!([{ "address": "study_me" }]);
+    let edit = json!({ "undefine": here, "make_code": here, "create_functions": here });
+    let report = agent.call("edit", edit).unwrap();
+    assert!(report.starts_with("Applied and saved: 3."), "{report}");
+    let again = agent.call("edit", json!({ "make_code": here }));
+    assert!(again.unwrap_err().contains("is code already"));
+    agent.call("undo", json!({})).unwrap();
+
     // Not every number in the code is a constant, so this takes the first that can have a name.
     let named = all.iter().find_map(|address| {
         let code = agent.call("decompile", json!({ "functions": [address] }));

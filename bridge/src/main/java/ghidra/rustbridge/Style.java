@@ -100,6 +100,11 @@ class Style {
 		return CodeUnitFormat.DEFAULT.getRepresentationString(unit);
 	}
 
+	/** {@return whether the listing has a heading, the stack variables and an end for functions} */
+	boolean isDetailed() {
+		return false;
+	}
+
 	/** Adds what a row of the listing has only in this style. */
 	void addTo(JsonObject row, Program program, Address address) {
 		// Nothing.
@@ -192,6 +197,11 @@ class Style {
 				out.append(i == 0 ? " " : ", ").append(operand((Instruction) unit, i));
 			}
 			return out.toString();
+		}
+
+		@Override
+		boolean isDetailed() {
+			return true;
 		}
 
 		@Override

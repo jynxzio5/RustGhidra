@@ -143,6 +143,7 @@ class Session {
 		r.put("listing.at", query((p, m) -> rowsAt(p)));
 		r.put("goto", query((p, m) -> resolve(p)));
 		r.put("function.at", query((p, m) -> functionAt(p)));
+		r.put("place", query((p, m) -> place(p)));
 		r.put("graph.function", query(this::graph));
 		r.put("functions", query((p, m) -> functions(p)));
 		r.put("symbols", query((p, m) -> symbols(p)));
@@ -165,6 +166,9 @@ class Session {
 		r.put("comment.set", query((p, m) -> setComment(p)));
 		r.put("edit.undo", query((p, m) -> undoOrRedo(true)));
 		r.put("edit.redo", query((p, m) -> undoOrRedo(false)));
+		r.put("number.write", new Route(Lane.DECOMPILE, (p, m) -> writeNumber(p)));
+		r.putAll(new EditTools(this).routes());
+		r.putAll(new SearchTools(this).routes());
 		r.putAll(new TypeTools(this).routes());
 		r.putAll(patches.routes());
 		r.putAll(scripts.routes());
@@ -659,11 +663,14 @@ class Session {
 	private JsonElement openListing() throws BridgeException {
 		Program current = requireProgram();
 		ListingIndex known = index;
-		if (known != null && indexProgram == current) {
+		if (known != null && indexProgram == current && known.isDetailed() == style.isDetailed()) {
 			known.update();
 		}
 		else {
-			index = new ListingIndex(current);
+			if (known != null && indexProgram == current) {
+				known.dispose();
+			}
+			index = new ListingIndex(current, style.isDetailed());
 			indexProgram = current;
 		}
 		generation++;
@@ -729,9 +736,28 @@ class Session {
 			case LABEL -> {
 				Symbol symbol = program.getSymbolTable().getPrimarySymbol(address);
 				o.addProperty("text", symbol == null ? "" : style.name(symbol));
+				o.addProperty("code", listing.getInstructionAt(address) != null);
 				o.addProperty("xrefs", program.getReferenceManager().getReferenceCountTo(address));
 			}
 			case UNIT -> renderUnit(program, address, o, style);
+			case SIGNATURE, END -> {
+				Function function = program.getFunctionManager().getFunctionContaining(address);
+				o.addProperty("text", function == null ? ""
+						: index.kind(row) == ListingIndex.Kind.END ? style.name(function)
+								: style.signature(function));
+			}
+			case VARIABLE -> {
+				Function function = program.getFunctionManager().getFunctionAt(address);
+				List<Variable> variables =
+					function == null ? List.of() : ListingIndex.variables(function);
+				int number = index.variable(row);
+				if (number < variables.size()) {
+					renderVariable(variables.get(number), o);
+				}
+			}
+			case HEAD, BREAK, EMPTY -> {
+				// The kind says it all.
+			}
 			case UNDEFINED -> {
 				o.addProperty("bytes",
 					hex(program, address, (int) Math.min(index.length(row),
@@ -743,6 +769,11 @@ class Session {
 			style.addTo(o, program, address);
 		}
 		return o;
+	}
+
+	static void renderVariable(Variable variable, JsonObject o) {
+		o.addProperty("text", IdaAssembly.stackName(variable));
+		o.addProperty("detail", IdaAssembly.place(variable));
 	}
 
 	static void renderUnit(Program program, Address address, JsonObject o, Style style) {
@@ -953,6 +984,31 @@ class Session {
 		return o;
 	}
 
+	/** Says where an address is: in which function, and in which part of the file. */
+	private JsonElement place(JsonObject p) throws BridgeException {
+		Program current = requireProgram();
+		Address address = address(current, string(p, "address"));
+		Function function = current.getFunctionManager().getFunctionContaining(address);
+		String name;
+		if (function == null) {
+			Symbol symbol = current.getSymbolTable().getPrimarySymbol(address);
+			name = symbol == null ? "" : style.name(symbol);
+		}
+		else {
+			Address entry = function.getEntryPoint();
+			long after = entry.hasSameAddressSpace(address) ? address.subtract(entry) : 0;
+			name = style.name(function) + (after == 0 ? ""
+					: (after < 0 ? "-" : "+") + Long.toHexString(Math.abs(after)).toUpperCase());
+		}
+		MemoryBlock block = current.getMemory().getBlock(address);
+		long offset = PatchTools.fileOffset(current, address);
+		JsonObject o = new JsonObject();
+		o.addProperty("name", name);
+		o.addProperty("segment", block == null ? "" : block.getName());
+		o.addProperty("file_offset", offset < 0 ? null : offset);
+		return o;
+	}
+
 	private JsonElement functions(JsonObject p) throws BridgeException {
 		Rows rows = new Rows(p);
 		Program current = requireProgram();
@@ -1151,11 +1207,26 @@ class Session {
 	private static String kindOf(Program program, Address address) {
 		CodeUnit unit = program.getListing().getCodeUnitContaining(address);
 		if (unit instanceof Instruction) {
-			return program.getFunctionManager().getFunctionContaining(address) == null ? "code"
-					: "function";
+			Function function = program.getFunctionManager().getFunctionContaining(address);
+			return function == null ? "code" : isFromLibrary(function) ? "library" : "function";
 		}
-		return unit instanceof Data data && data.isDefined() ? data.hasStringValue() ? "text" : "data"
-				: "unknown";
+		if (!(unit instanceof Data data) || !data.isDefined()) {
+			return "unknown";
+		}
+		return data.hasStringValue() ? "text" : isExternal(data) ? "external" : "data";
+	}
+
+	/** {@return whether this is known to come from a library that was linked into the program} */
+	static boolean isFromLibrary(Function function) {
+		return function.getProgram()
+				.getBookmarkManager()
+				.getBookmark(function.getEntryPoint(), BookmarkType.ANALYSIS,
+					"Function ID Analyzer") != null;
+	}
+
+	private static boolean isExternal(Data data) {
+		Reference reference = data.isPointer() ? data.getPrimaryReference(0) : null;
+		return reference != null && reference.isExternalReference();
 	}
 
 	private JsonElement xrefs(JsonObject p) throws BridgeException {
@@ -1679,13 +1750,24 @@ class Session {
 		return number;
 	}
 
-	private JsonElement nameNumber(JsonObject p) throws Exception {
+	/** Writes a number in the C code in another way, such as 64 instead of 0x40. */
+	private JsonElement writeNumber(JsonObject p) throws Exception {
 		Program current = requireEditable();
 		Varnode number = numberAt(current, p);
+		return nameNumber(current, number,
+			Numbers.written(tokenAt(current, p), number, string(p, "format")));
+	}
+
+	private JsonElement nameNumber(JsonObject p) throws Exception {
+		Program current = requireEditable();
+		return nameNumber(current, numberAt(current, p), string(p, "name").trim());
+	}
+
+	private JsonElement nameNumber(Program current, Varnode number, String name) throws Exception {
 		boolean applied = false;
 		int transaction = current.startTransaction("Name Number");
 		try {
-			Numbers.name(lastResults.getHighFunction(), number, string(p, "name").trim());
+			Numbers.name(lastResults.getHighFunction(), number, name);
 			applied = true;
 		}
 		finally {

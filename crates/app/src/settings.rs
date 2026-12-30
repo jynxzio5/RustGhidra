@@ -35,6 +35,10 @@ impl Style {
 #[serde(default)]
 pub struct Settings {
     pub style: Style,
+    /// Dark text on a light background.
+    pub light: bool,
+    /// Whether the IDA style shows the bytes of each instruction.
+    pub opcode_bytes: bool,
 }
 
 impl Global for Settings {}
@@ -76,14 +80,15 @@ mod tests {
 
     #[test]
     fn settings_are_the_same_after_a_start() {
-        let settings = Settings { style: Style::Ida };
+        let settings = Settings {
+            style: Style::Ida,
+            light: true,
+            ..Default::default()
+        };
         let text = serde_json::to_string(&settings).unwrap();
-        assert_eq!(text, r#"{"style":"ida"}"#);
         assert_eq!(serde_json::from_str::<Settings>(&text).unwrap(), settings);
-        // One from an earlier version, which had none of this.
-        assert_eq!(
-            serde_json::from_str::<Settings>("{}").unwrap(),
-            Settings::default()
-        );
+        // One from an earlier version, which had less.
+        let old = serde_json::from_str::<Settings>(r#"{"style":"ida"}"#).unwrap();
+        assert_eq!((old.style, old.light), (Style::Ida, false));
     }
 }

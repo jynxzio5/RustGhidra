@@ -932,3 +932,171 @@ fn ida_style_names_lead_to_the_same_places() {
         engine.shut_down();
     });
 }
+
+/// What the keys C, U, P, D, A, * and H do, and the searches.
+#[test]
+#[ignore = "needs a built engine"]
+fn bytes_can_be_told_what_they_are_and_be_found() {
+    let folder = TempFolder::new("by-hand");
+    let sample = env::var("RUSTGHIDRA_SAMPLE").expect("RUSTGHIDRA_SAMPLE");
+    let (engine, _events) = Engine::start(&Install::find().unwrap(), None).unwrap();
+
+    block_on(async {
+        let project = json!({ "directory": folder.0, "name": "by-hand" });
+        let _: ProjectInfo = engine.request("project.create", project).await.unwrap();
+        let file = json!({ "file": sample });
+        let imported: Imported = engine.request("import.run", file).await.unwrap();
+        let open = json!({ "path": imported.path });
+        let program: ProgramInfo = engine.request("program.open", open).await.unwrap();
+        let _: AnalysisResult = engine.request("analysis.run", json!({})).await.unwrap();
+
+        // The rows at an address, the item itself last.
+        let rows_at = async |address: &str| -> Vec<ListingRow> {
+            let _: ListingInfo = engine.request("listing.open", json!({})).await.unwrap();
+            let at = json!({ "address": address });
+            let page: ListingPage = engine.request("listing.at", at).await.unwrap();
+            page.rows
+        };
+        let change = async |method: &str, address: &str, more: Value| {
+            let mut params = more;
+            params["address"] = address.into();
+            engine.request::<Done>(method, params).await
+        };
+        let done = async |method: &str, address: &str, more: Value| {
+            let done = change(method, address, more).await.unwrap();
+            assert!(!done.text.is_empty());
+        };
+        let look = |rows: &[ListingRow]| format!("{rows:?}");
+
+        // A function is taken apart and made again, and is the same as before.
+        let functions: Rows<Function> = engine.request("functions", json!({})).await.unwrap();
+        let function = functions
+            .rows
+            .iter()
+            .find(|function| !function.thunk && function.size > 150)
+            .unwrap();
+        let start = function.address.as_str();
+        let before = rows_at(start).await;
+        assert!(before.iter().any(|row| row.kind == RowKind::Function));
+        done("code.undefine", start, json!({})).await;
+        assert_eq!(
+            rows_at(start).await.last().unwrap().kind,
+            RowKind::Undefined
+        );
+        done("code.make", start, json!({})).await;
+        assert!(rows_at(start).await.last().unwrap().code);
+        assert!(change("code.make", start, json!({})).await.is_err());
+        done("function.make", start, json!({})).await;
+        assert_eq!(look(&rows_at(start).await), look(&before));
+        done("function.delete", start, json!({})).await;
+        let rows = rows_at(start).await;
+        assert!(rows.iter().all(|row| row.kind != RowKind::Function));
+        done("function.make", start, json!({})).await;
+
+        // D goes from one size to the next, * repeats the item, A reads text.
+        let strings: Rows<DefinedString> = engine.request("strings", json!({})).await.unwrap();
+        let string = strings
+            .rows
+            .iter()
+            .find(|string| string.length > 20 && ["unicode", "string"].contains(&&*string.kind))
+            .unwrap();
+        let item = string.address.as_str();
+        let length = async || rows_at(item).await.last().unwrap().length;
+        assert_eq!(length().await, string.length as u64);
+        let mut lengths = Vec::new();
+        for _ in 0..5 {
+            done("data.make", item, json!({})).await;
+            lengths.push(length().await);
+        }
+        assert_eq!(lengths, [1, 2, 4, 8, 1]);
+        done("data.make", item, json!({ "size": "word" })).await;
+        done("array.make", item, json!({ "count": "0x8" })).await;
+        assert_eq!(length().await, 16);
+        assert!(
+            change("array.make", item, json!({ "count": "0" }))
+                .await
+                .is_err()
+        );
+        done("code.undefine", item, json!({})).await;
+        done("string.make", item, json!({})).await;
+        // The analysis counts the zeros up to the next string as well.
+        assert!(length().await.abs_diff(string.length as u64) < 8);
+
+        // Every search: the next one after a place is the next one in the list of all.
+        let search = async |what: &str, find: &str, more: Value| {
+            let mut params = more;
+            params["what"] = what.into();
+            params["find"] = find.into();
+            engine.request::<Rows<Found>>("search.run", params).await
+        };
+        let first = &program.blocks[0].start;
+        for (what, find) in [("text", "rsp"), ("bytes", "8b ??"), ("number", "0x10")] {
+            let all = search(what, find, json!({ "all": true }))
+                .await
+                .unwrap()
+                .rows;
+            assert!(all.len() > 1, "{what}");
+            let mut from = first.clone();
+            for expected in all.iter().take(2) {
+                let next = search(what, find, json!({ "from": from })).await.unwrap();
+                assert_eq!(next.rows[0].address, expected.address, "{what}");
+                from = expected.address.clone();
+            }
+        }
+        for (what, find) in [
+            ("bytes", "zz"),
+            ("bytes", "??"),
+            ("number", "abc"),
+            ("text", ""),
+        ] {
+            assert!(
+                search(what, find, json!({})).await.is_err(),
+                "{what} {find}"
+            );
+        }
+
+        // H changes a number and changes it back.
+        let numbers = search("number", "0x10", json!({ "all": true }))
+            .await
+            .unwrap();
+        let mut numbers = numbers
+            .rows
+            .iter()
+            .filter(|found| found.text.ends_with(",0x10"));
+        let number = numbers.next().unwrap().address.as_str();
+        let before = rows_at(number).await;
+        let operands = &before.iter().find(|row| row.code).unwrap().operands;
+        let operand = operands.iter().rposition(|o| o.text == "0x10").unwrap();
+        let toggle = json!({ "format": "toggle", "operand": operand });
+        done("number.format", number, toggle.clone()).await;
+        let shown = look(&rows_at(number).await);
+        assert!(
+            shown.contains(r#""16""#) && shown != look(&before),
+            "{shown}"
+        );
+        done("number.format", number, json!({ "format": "toggle" })).await;
+        assert_eq!(look(&rows_at(number).await), look(&before));
+
+        // The same in the C code.
+        let mut changed = false;
+        for function in functions.rows.iter().filter(|function| !function.thunk) {
+            let at = json!({ "address": function.address });
+            let code: Decompiled = engine.request("decompile", at.clone()).await.unwrap();
+            let number = tokens(&code).find(|(.., token)| {
+                token.number && token.text.starts_with("0x") && token.text.len() == 4
+            });
+            let Some((line, token, found)) = number else {
+                continue;
+            };
+            let mut params = place(&code, (line, token, found));
+            params["format"] = "toggle".into();
+            let _: Value = engine.request("number.write", params).await.unwrap();
+            let after: Decompiled = engine.request("decompile", at).await.unwrap();
+            let value = u64::from_str_radix(&found.text[2..], 16).unwrap();
+            assert_eq!(after.lines[line].tokens[token].text, value.to_string());
+            changed = true;
+            break;
+        }
+        assert!(changed);
+    });
+}

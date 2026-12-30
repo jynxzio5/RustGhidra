@@ -172,6 +172,17 @@ pub enum RowKind {
     Label,
     Unit,
     Undefined,
+    // Only the IDA style has these.
+    /// The line above a function.
+    Head,
+    Signature,
+    /// A variable on the stack, with its place in `detail`.
+    Variable,
+    /// The end of a function.
+    End,
+    /// A line behind code that does not go on.
+    Break,
+    Empty,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -242,6 +253,30 @@ pub enum Branch {
     Always,
     Taken,
     NotTaken,
+}
+
+/// Something that a search has found.
+#[derive(Clone, Debug, Deserialize)]
+pub struct Found {
+    pub address: String,
+    pub function: Option<String>,
+    pub text: String,
+}
+
+/// What a change has done, for people to read.
+#[derive(Clone, Debug, Deserialize)]
+pub struct Done {
+    pub text: String,
+}
+
+/// What an address is part of.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct Surroundings {
+    /// The function or name there, with the distance from its start, like `main+5`.
+    pub name: String,
+    pub segment: String,
+    /// Where it is in the imported file.
+    pub file_offset: Option<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -326,10 +361,14 @@ pub struct OverviewPart {
 #[serde(rename_all = "snake_case")]
 pub enum PartKind {
     Function,
+    /// A function that comes from a known library.
+    Library,
     /// Code that is in no function.
     Code,
     Data,
     Text,
+    /// Something that the program takes from others.
+    External,
     Unknown,
 }
 

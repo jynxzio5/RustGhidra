@@ -606,62 +606,16 @@ class AgentTools {
 		return o;
 	}
 
-	private static boolean matches(byte[] buffer, int at, byte[] bytes, byte[] mask) {
-		for (int i = 0; i < bytes.length; i++) {
-			if ((buffer[at + i] & mask[i]) != bytes[i]) {
-				return false;
-			}
-		}
-		return true;
-	}
-
 	private JsonElement findBytes(JsonObject p, TaskMonitor monitor) throws Exception {
 		Program program = session.requireProgram();
-		String[] parts = string(p, "bytes").trim().split("[\\s,]+");
-		if (parts.length == 1 && parts[0].length() > 2) {
-			parts = parts[0].split("(?<=\\G..)");
-		}
-		byte[] bytes = new byte[parts.length];
-		byte[] mask = new byte[parts.length];
-		for (int i = 0; i < parts.length; i++) {
-			if (parts[i].matches("\\?{1,2}")) {
-				continue;
-			}
-			if (!parts[i].matches("[0-9a-fA-F]{2}")) {
-				throw new BridgeException("bad_request", "\"" + parts[i] +
-					"\" is not a byte. Write bytes as two hex digits, and ?? for any byte.");
-			}
-			bytes[i] = (byte) Integer.parseInt(parts[i], 16);
-			mask[i] = (byte) 0xff;
-		}
-		int first = 0;
-		while (first < mask.length && mask[first] == 0) {
-			first++;
-		}
-		if (first == mask.length) {
-			throw new BridgeException("bad_request", "Give at least one byte that is not ??.");
-		}
+		SearchTools.Bytes bytes = SearchTools.Bytes.read(string(p, "bytes"));
 		Hits hits = new Hits(number(p, "limit", 50));
-		// Memory.findBytes reads one byte at a time, which takes long in a large program.
-		int step = 1 << 20;
-		byte[] buffer = new byte[step + bytes.length - 1];
-		for (MemoryBlock block : program.getMemory().getBlocks()) {
-			if (!block.isInitialized()) {
-				continue;
+		bytes.find(program, null, address -> {
+			if (hits.wantsMore()) {
+				hits.rows.add(hit(program, address, hex(program, address, bytes.bytes().length)));
 			}
-			for (long from = 0; from < block.getSize(); from += step) {
-				monitor.checkCancelled();
-				int count = block.getBytes(block.getStart().add(from), buffer, 0,
-					(int) Math.min(buffer.length, block.getSize() - from));
-				for (int at = 0; at < step && at + bytes.length <= count; at++) {
-					if (buffer[at + first] == bytes[first] && matches(buffer, at, bytes, mask) &&
-						hits.wantsMore()) {
-						Address found = block.getStart().add(from + at);
-						hits.rows.add(hit(program, found, hex(program, found, bytes.length)));
-					}
-				}
-			}
-		}
+			return true;
+		}, monitor);
 		return hits.toJson();
 	}
 
@@ -936,6 +890,13 @@ class AgentTools {
 		DecompInterface decompiler = new DecompInterface();
 		int transaction = program.startTransaction("Agent Edits");
 		try {
+			each(p, "undefine", results, item -> EditTools.undefine(program,
+				place(program, places, string(item, "address"))));
+			each(p, "make_code", results, item -> {
+				Address address = place(program, places, string(item, "address"));
+				EditTools.makeCode(program, address, monitor);
+				return address + " is code now";
+			});
 			each(p, "create_functions", results, item -> {
 				Address address = place(program, places, string(item, "address"));
 				if (program.getListing().getInstructionAt(address) == null) {

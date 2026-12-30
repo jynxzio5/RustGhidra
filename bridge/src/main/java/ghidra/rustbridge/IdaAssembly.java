@@ -30,6 +30,7 @@ import ghidra.program.model.symbol.*;
 class IdaAssembly {
 
 	private static final String NAME = "[A-Za-z_$?@][\\w$?@.]*(?:\\+[0-9A-Fa-f]+h?)?";
+	private static final Pattern THREAD_BLOCK = Pattern.compile("\\[[^\\]]*\\boffset ");
 	private static final Pattern IMPORTED = Pattern.compile("\\[->(?:[^\\]]*::)?([^\\]:]+)\\]");
 	/** A name, or a number with its sign. */
 	private static final Pattern WORD =
@@ -147,8 +148,8 @@ class IdaAssembly {
 	static String operand(Instruction instruction, int number) {
 		Program program = instruction.getProgram();
 		String text = CodeUnitFormat.DEFAULT.getOperandRepresentationString(instruction, number);
-		if (text.contains("[offset ")) {
-			// Something in the block of a thread, as in gs:[30h].
+		if (THREAD_BLOCK.matcher(text).find()) {
+			// Something in the block of a thread, as in gs:[30h] or [rax+8].
 			text = instruction.getDefaultOperandRepresentation(number);
 		}
 		for (Reference reference : instruction.getOperandReferences(number)) {
@@ -179,7 +180,8 @@ class IdaAssembly {
 				.replaceAll(found -> Matcher.quoteReplacement(word(program, found, wide)))
 				.replaceAll("\\*1(?=[\\]+ -])", "")
 				.replace(" + ", "+")
-				.replace(" - ", "-");
+				.replace(" - ", "-")
+				.replace("+-", "-");
 		if (text.contains("ptr [__imp_") || text.startsWith("[__imp_")) {
 			return text.replaceFirst("(?:\\w+ ptr )?\\[__imp_([^\\]]+)\\]", segment + "$1");
 		}
@@ -197,8 +199,44 @@ class IdaAssembly {
 		if (size.find() && isSaidByRegister(instruction, number, size.group(1))) {
 			text = text.substring(size.end());
 		}
+		text = text.replaceFirst("\\b([fg]s):\\[([0-9A-F]+h?)\\]", (wide ? "" : "large ") + "$1:$2");
 		boolean jump = instruction.getFlowType().isJump() && !instruction.getFlowType().isComputed();
 		return jump && instruction.getLength() == 2 ? "short " + text : text;
+	}
+
+	/** {@return what a variable on the stack is called in instructions} */
+	static String stackName(Variable variable) {
+		String name = variable.getName();
+		return STACK.matcher(name).matches()
+				? stackName(name, variable.getProgram().getDefaultPointerSize() == 8)
+				: name;
+	}
+
+	private static String stackName(String name, boolean wide) {
+		Matcher stack = STACK.matcher(name);
+		if (!stack.matches()) {
+			return name;
+		}
+		long offset = Long.parseLong(stack.group(2), 16);
+		return stack.group(1) == null ? "var_%X".formatted(offset)
+				: "arg_%X".formatted(Math.max(0, offset - (wide ? 8 : 4)));
+	}
+
+	/** Says where a variable is and how large, as in {@code dword ptr -18h}. */
+	static String place(Variable variable) {
+		String size = switch (variable.getLength()) {
+			case 1 -> "byte";
+			case 2 -> "word";
+			case 4 -> "dword";
+			case 8 -> "qword";
+			case 10 -> "tbyte";
+			case 16 -> "xmmword";
+			case 32 -> "ymmword";
+			default -> variable.getDataType() instanceof Composite type ? type.getName() : "byte";
+		};
+		int offset = variable.getStackOffset();
+		return size + " ptr " + (offset < 0 ? "-" : " ") +
+			number(Integer.toHexString(Math.abs(offset)));
 	}
 
 	private static String word(Program program, java.util.regex.MatchResult found, boolean wide) {
@@ -208,11 +246,9 @@ class IdaAssembly {
 			String sign = minus ? "-" : found.group(2) == null ? "" : "+";
 			return sign + number(found.group(4));
 		}
-		Matcher stack = STACK.matcher(name);
-		if (stack.matches()) {
-			long offset = Long.parseLong(stack.group(2), 16);
-			return stack.group(1) == null ? "var_%X".formatted(offset)
-					: "arg_%X".formatted(Math.max(0, offset - (wide ? 8 : 4)));
+		String variable = stackName(name, wide);
+		if (!variable.equals(name)) {
+			return variable;
 		}
 		boolean register = name.equals(name.toUpperCase(Locale.ROOT)) &&
 			program.getRegister(name) != null;

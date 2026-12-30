@@ -32,8 +32,19 @@ import ghidra.program.util.ProgramEvent;
  */
 class ListingIndex {
 
+	/** The ones after UNDEFINED are only there with all details. */
 	enum Kind {
-		BLOCK, FUNCTION, PRE_COMMENT, LABEL, UNIT, UNDEFINED
+		BLOCK, FUNCTION, PRE_COMMENT, LABEL, UNIT, UNDEFINED,
+		/** The line above a function. */
+		HEAD,
+		SIGNATURE,
+		/** A variable on the stack. */
+		VARIABLE,
+		/** The line below a function. */
+		END,
+		/** Where code does not go on to what is below it. */
+		BREAK,
+		EMPTY
 	}
 
 	static final int UNDEFINED_BYTES_PER_ROW = 8;
@@ -43,15 +54,19 @@ class ListingIndex {
 	private static final Kind[] KINDS = Kind.values();
 
 	private final Program program;
-	private final Changes changes = new Changes();
+	/** Whether functions have a heading, their stack variables and an end. */
+	private final boolean detailed;
+	private final Changes changes;
 	private final EventQueueID queue;
 	private List<Piece> pieces = List.of();
 	/** The first row of each piece. */
 	private int[] firstRows = {};
 	private int size;
 
-	ListingIndex(Program program) {
+	ListingIndex(Program program, boolean detailed) {
 		this.program = program;
+		this.detailed = detailed;
+		changes = new Changes(detailed);
 		queue = program.createPrivateEventQueue(changes, 500);
 		update();
 	}
@@ -63,6 +78,7 @@ class ListingIndex {
 	/** Catches up with what has changed in the program since the last time. */
 	void update() {
 		program.flushPrivateEventQueue(queue);
+		Set<Address> resized = changes.takeResized();
 		Set<Place> touched = changes.take();
 		if (touched == null) {
 			pieces = new ArrayList<>();
@@ -73,7 +89,7 @@ class ListingIndex {
 		}
 		else {
 			for (Piece piece : pieces) {
-				if (piece.isIn(touched)) {
+				if (piece.isIn(touched) || !Collections.disjoint(piece.ended, resized)) {
 					fill(piece);
 				}
 			}
@@ -88,6 +104,30 @@ class ListingIndex {
 
 	int size() {
 		return size;
+	}
+
+	boolean isDetailed() {
+		return detailed;
+	}
+
+	/** {@return which of the variables of its function a row is about} */
+	int variable(int row) {
+		int at = pieceOf(row);
+		Piece piece = pieces.get(at);
+		int entry = piece.entryOf(row - firstRows[at]);
+		int first = entry;
+		while (first > 0 && KINDS[piece.kinds[first - 1]] == Kind.VARIABLE) {
+			first--;
+		}
+		return entry - first;
+	}
+
+	/** {@return the variables on the stack of a function, from the lowest address up} */
+	static List<Variable> variables(Function function) {
+		if (function.isThunk() || function.isExternal()) {
+			return List.of();
+		}
+		return Arrays.asList(function.getStackFrame().getStackVariables());
 	}
 
 	Address address(int row) {
@@ -119,10 +159,23 @@ class ListingIndex {
 	}
 
 	/**
-	 * {@return the first row of the group that shows an address, or -1 if no row does}
+	 * {@return the first row of the group that shows an address, or -1 if no row does. For a
+	 * function, it is the one with its name}
 	 * @param target the address to find
 	 */
 	int locate(Address target) {
+		int row = first(target);
+		while (row >= 0 && row + 1 < size && isAboveName(kind(row))) {
+			row++;
+		}
+		return row;
+	}
+
+	private static boolean isAboveName(Kind kind) {
+		return kind == Kind.HEAD || kind == Kind.SIGNATURE || kind == Kind.EMPTY;
+	}
+
+	private int first(Address target) {
 		int low = 0;
 		int high = pieces.size() - 1;
 		while (low <= high) {
@@ -179,6 +232,7 @@ class ListingIndex {
 		}
 		AddressSet range = new AddressSet(first, piece.end);
 		Headers headers = new Headers(piece, range);
+		Set<Long> ends = detailed ? ends(piece) : Set.of();
 		InstructionIterator instructions = listing.getInstructions(range, true);
 		DataIterator data = listing.getDefinedData(range, true);
 		CodeUnit nextInstruction = instructions.hasNext() ? instructions.next() : null;
@@ -200,9 +254,44 @@ class ListingIndex {
 			headers.addAt(start);
 			piece.add(start, Kind.UNIT, unit.getLength());
 			cursor = start + unit.getLength();
+			if (!detailed) {
+				continue;
+			}
+			if (ends.contains(cursor - 1)) {
+				piece.add(start, Kind.END, unit.getLength());
+				piece.add(start, Kind.EMPTY, unit.getLength());
+			}
+			else if (unit instanceof Instruction instruction && !instruction.hasFallthrough()) {
+				piece.add(start, Kind.BREAK, unit.getLength());
+			}
 		}
 		addUndefined(piece, headers, cursor, piece.end.subtract(piece.start) + 1);
 		piece.trim();
+	}
+
+	/** Where functions end, as the offsets of their last bytes in a piece. */
+	private Set<Long> ends(Piece piece) {
+		Set<Long> ends = new HashSet<>();
+		FunctionManager functions = program.getFunctionManager();
+		Function across = functions.getFunctionContaining(piece.start);
+		if (across != null && !across.getEntryPoint().equals(piece.start)) {
+			addEnd(piece, across, ends);
+		}
+		for (Function function : functions.getFunctions(new AddressSet(piece.start, piece.end),
+			true)) {
+			addEnd(piece, function, ends);
+		}
+		return ends;
+	}
+
+	/** Some functions have other parts far away, which do not count. */
+	private static void addEnd(Piece piece, Function function, Set<Long> ends) {
+		AddressRange part = function.getBody().getRangeContaining(function.getEntryPoint());
+		if (part != null && part.getMaxAddress().compareTo(piece.start) >= 0 &&
+			part.getMaxAddress().compareTo(piece.end) <= 0) {
+			ends.add(part.getMaxAddress().subtract(piece.start));
+			piece.ended.add(function.getEntryPoint());
+		}
 	}
 
 	/** Adds the bytes from one offset up to another, with a new entry wherever something is named. */
@@ -244,16 +333,37 @@ class ListingIndex {
 		void addAt(long offset) {
 			boolean label = labels.contains(offset);
 			// A function always has a symbol.
-			boolean function = label && program.getFunctionManager()
-					.getFunctionAt(piece.start.add(offset)) != null;
-			if (function) {
+			Function function = !label ? null
+					: program.getFunctionManager().getFunctionAt(piece.start.add(offset));
+			if (function != null && detailed) {
+				addDetails(offset, function);
+			}
+			else if (function != null) {
 				piece.add(offset, Kind.FUNCTION, 1);
 			}
 			if (comments.contains(offset)) {
 				piece.add(offset, Kind.PRE_COMMENT, 1);
 			}
-			if (label && !function) {
+			if (label && function == null) {
+				if (detailed && program.getListing()
+						.getInstructionAt(piece.start.add(offset)) != null) {
+					piece.add(offset, Kind.EMPTY, 1);
+				}
 				piece.add(offset, Kind.LABEL, 1);
+			}
+		}
+
+		private void addDetails(long offset, Function function) {
+			for (Kind kind : List.of(Kind.HEAD, Kind.EMPTY, Kind.SIGNATURE, Kind.FUNCTION,
+				Kind.EMPTY)) {
+				piece.add(offset, kind, 1);
+			}
+			int count = variables(function).size();
+			for (int i = 0; i < count; i++) {
+				piece.add(offset, Kind.VARIABLE, 1);
+			}
+			if (count > 0) {
+				piece.add(offset, Kind.EMPTY, 1);
 			}
 		}
 
@@ -280,6 +390,8 @@ class ListingIndex {
 		private int[] firstRow;
 		private int entries;
 		private int rows;
+		/** The functions that end here, by where they start. */
+		private final Set<Address> ended = new HashSet<>();
 
 		Piece(MemoryBlock block, Address start, Address end) {
 			this.block = block;
@@ -296,6 +408,7 @@ class ListingIndex {
 			firstRow = new int[16];
 			entries = 0;
 			rows = 0;
+			ended.clear();
 		}
 
 		void trim() {
@@ -406,8 +519,21 @@ class ListingIndex {
 
 	/** Collects which pieces are out of date. */
 	private static class Changes implements DomainObjectListener {
+		private final boolean detailed;
 		/** Null when everything is. */
 		private Set<Place> touched;
+		/** The functions that may end somewhere else now. */
+		private Set<Address> resized = new HashSet<>();
+
+		Changes(boolean detailed) {
+			this.detailed = detailed;
+		}
+
+		synchronized Set<Address> takeResized() {
+			Set<Address> taken = resized;
+			resized = new HashSet<>();
+			return taken;
+		}
 
 		synchronized Set<Place> take() {
 			Set<Place> taken = touched;
@@ -438,6 +564,9 @@ class ListingIndex {
 			if (!(change.getEventType() instanceof ProgramEvent event)) {
 				touched = null;
 				return;
+			}
+			if (detailed) {
+				noteDetails(event, change);
 			}
 			switch (event) {
 				case CODE_ADDED, CODE_REMOVED, CODE_REPLACED, COMMENT_CHANGED, FUNCTION_ADDED,
@@ -472,6 +601,45 @@ class ListingIndex {
 					// These change what is in a row at most, not which rows there are.
 				}
 				default -> touched = null;
+			}
+		}
+
+		private void noteDetails(ProgramEvent event, DomainObjectChangeRecord change) {
+			if (!(change instanceof ProgramChangeRecord record)) {
+				return;
+			}
+			switch (event) {
+				case FUNCTION_ADDED, FUNCTION_REMOVED, FUNCTION_BODY_CHANGED, FUNCTION_CHANGED -> {
+					if (record.getStart() == null) {
+						return;
+					}
+					touch(record.getStart(), record.getStart());
+					if (event != ProgramEvent.FUNCTION_CHANGED) {
+						resized.add(record.getStart());
+					}
+					AddressSetView body = record.getOldValue() instanceof AddressSetView old ? old
+							: record.getObject() instanceof Function function && !function.isDeleted()
+									? function.getBody()
+									: null;
+					AddressRange part =
+						body == null ? null : body.getRangeContaining(record.getStart());
+					if (part != null) {
+						touch(part.getMaxAddress(), part.getMaxAddress());
+					}
+				}
+				case SYMBOL_ADDED, SYMBOL_RENAMED, SYMBOL_REMOVED -> {
+					for (Object about : Arrays.asList(record.getObject(), record.getOldValue(),
+						record.getNewValue())) {
+						if (about instanceof Symbol symbol && !symbol.isDeleted() &&
+							symbol.getSymbolType().equals(SymbolType.LOCAL_VAR) &&
+							symbol.getParentNamespace() instanceof Function function) {
+							touch(function.getEntryPoint(), function.getEntryPoint());
+						}
+					}
+				}
+				default -> {
+					// Nothing more than without details.
+				}
 			}
 		}
 

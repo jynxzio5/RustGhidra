@@ -4,9 +4,9 @@ use engine::{OverviewPart, PartKind};
 use gpui::{
     Bounds, Context, Entity, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
     MouseMoveEvent, ParentElement, Pixels, Render, Styled, Task, Window, canvas, div, fill, point,
-    px, size,
+    px, rgb, size,
 };
-use gpui_component::{ActiveTheme, h_flex};
+use gpui_component::{ActiveTheme, StyledExt, h_flex};
 use serde_json::json;
 
 use crate::{
@@ -103,20 +103,23 @@ fn pieces(parts: &[OverviewPart]) -> Vec<(f64, f64, PartKind)> {
     pieces
 }
 
-const LEGEND: [(PartKind, &str); 5] = [
-    (PartKind::Function, "Function"),
-    (PartKind::Code, "Other code"),
+const LEGEND: [(PartKind, &str); 6] = [
+    (PartKind::Library, "Library function"),
+    (PartKind::Function, "Regular function"),
+    (PartKind::Code, "Instruction"),
     (PartKind::Data, "Data"),
-    (PartKind::Text, "Text"),
-    (PartKind::Unknown, "Unknown"),
+    (PartKind::Unknown, "Unexplored"),
+    (PartKind::External, "External symbol"),
 ];
+
+/// Where the cursor is.
+const MARK: u32 = 0xffe14d;
 
 impl Render for Band {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let pieces = pieces(&self.parts);
         let cursor = self.session.read(cx).cursor();
         let cursor = cursor.and_then(|address| place_of(&self.parts, address));
-        let arrow = cx.theme().foreground;
         let band = cx.entity();
         let strip = canvas(
             move |bounds, _, cx| band.update(cx, |band, _| band.bounds = bounds),
@@ -131,25 +134,43 @@ impl Render for Band {
                     window.paint_quad(fill(area, Palette::part(kind)));
                 }
                 if let Some(cursor) = cursor {
-                    let area = Bounds::new(
-                        point(x(cursor) - px(1.), bounds.top()),
-                        size(px(3.), bounds.size.height),
+                    // An arrow from above.
+                    for row in 0..6 {
+                        let half = px(5. - row as f32);
+                        let area = Bounds::new(
+                            point(x(cursor) - half, bounds.top() + px(row as f32)),
+                            size(half * 2. + px(1.), px(1.)),
+                        );
+                        window.paint_quad(fill(area, rgb(MARK)));
+                    }
+                    let line = Bounds::new(
+                        point(x(cursor), bounds.top()),
+                        size(px(1.), bounds.size.height),
                     );
-                    window.paint_quad(fill(area, arrow));
+                    window.paint_quad(fill(line, rgb(MARK)));
                 }
             },
         )
         .size_full();
-        h_flex()
+        let legend = LEGEND.map(|(kind, name)| {
+            h_flex()
+                .gap_2()
+                .text_xs()
+                .child(div().w(px(18.)).h(px(12.)).bg(Palette::part(kind)))
+                .child(name)
+        });
+        div()
+            .v_flex()
             .px_2()
             .py_1()
-            .gap_3()
+            .gap_1()
+            .bg(cx.theme().title_bar)
             .border_b_1()
             .border_color(cx.theme().border)
             .child(
                 div()
-                    .flex_1()
-                    .h(px(14.))
+                    .w_full()
+                    .h(px(18.))
                     .bg(cx.theme().muted)
                     .cursor_pointer()
                     .on_mouse_down(
@@ -165,14 +186,7 @@ impl Render for Band {
                     }))
                     .child(strip),
             )
-            .children(LEGEND.map(|(kind, name)| {
-                h_flex()
-                    .gap_1()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(div().size(px(9.)).bg(Palette::part(kind)))
-                    .child(name)
-            }))
+            .child(h_flex().gap_4().children(legend))
     }
 }
 

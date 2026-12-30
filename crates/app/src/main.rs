@@ -2,6 +2,7 @@
 
 mod actions;
 mod address;
+mod debugging;
 mod folding;
 mod graph_layout;
 mod names;
@@ -29,11 +30,11 @@ fn main() {
             .map(|path| path.to_string_lossy().into_owned()),
     };
     gpui_platform::application()
-        .with_assets(gpui_kit_assets::Assets)
+        .with_assets(gpui_kit_assets::AllAssets)
         .run(move |cx: &mut App| {
             gpui_component::init(cx);
-            palette::apply(cx);
             let settings = Settings::load();
+            palette::apply(settings.light, cx);
             actions::bind_keys(settings.style, cx);
             cx.set_global(settings);
             cx.on_window_closed(|cx, _| {

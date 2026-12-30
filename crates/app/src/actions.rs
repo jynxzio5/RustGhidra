@@ -2,6 +2,18 @@ use gpui::{Action, App, Global, KeyBinding, actions};
 
 use crate::{panels::TableKind, settings::Style, views::View};
 
+/// What to look for in a program.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Search {
+    Text,
+    Bytes,
+    Number,
+    /// The next instruction, defined data, or bytes that are neither.
+    Code,
+    Data,
+    Unexplored,
+}
+
 actions!(
     rustghidra,
     [
@@ -33,6 +45,30 @@ actions!(
         ToggleCode,
         ShowCode,
         SwitchStyle,
+        SwitchLight,
+        SwitchOpcodeBytes,
+        ResetDesktop,
+        CloseView,
+        MakeCode,
+        Undefine,
+        MakeFunction,
+        DeleteFunction,
+        MakeString,
+        MakeArray,
+        ToggleBreakpoint,
+        StartOrContinue,
+        PauseProcess,
+        TerminateProcess,
+        DetachProcess,
+        AttachProcess,
+        StepInto,
+        StepOver,
+        StepOut,
+        RunToCursor,
+        ShowInstruction,
+        Choice,
+        ShowAbout,
+        ShowManual,
         CopyAddress,
         ToggleFold,
         FoldAll,
@@ -73,6 +109,43 @@ pub struct RunScript(pub String);
 #[action(namespace = rustghidra, no_json)]
 pub struct EditScript(pub String);
 
+/// Makes data at the cursor: a `byte`, `word`, `dword`, `qword` or `offset`, or with nothing the
+/// next size.
+#[derive(Action, Clone, PartialEq)]
+#[action(namespace = rustghidra, no_json)]
+pub struct MakeData(pub Option<&'static str>);
+
+/// Writes the number at the cursor as `hex`, `decimal`, `binary` or `character`, or with `toggle`
+/// as the other one of the first two.
+#[derive(Action, Clone, PartialEq)]
+#[action(namespace = rustghidra, no_json)]
+pub struct WriteNumber(pub &'static str);
+
+/// Asks what to look for.
+#[derive(Action, Clone, PartialEq)]
+#[action(namespace = rustghidra, no_json)]
+pub struct Find(pub Search);
+
+/// Goes to the next place with what someone looked for before.
+#[derive(Action, Clone, PartialEq)]
+#[action(namespace = rustghidra, no_json)]
+pub struct FindNext(pub Option<Search>);
+
+/// Lets someone pick a place from a list.
+#[derive(Action, Clone, PartialEq)]
+#[action(namespace = rustghidra, no_json)]
+pub struct Choose(pub TableKind);
+
+/// Shows what is at an address in the memory of the program that is being debugged.
+#[derive(Action, Clone, PartialEq)]
+#[action(namespace = rustghidra, no_json)]
+pub struct GoToMemory(pub u64);
+
+/// Asks for a new value for a register.
+#[derive(Action, Clone, PartialEq)]
+#[action(namespace = rustghidra, no_json)]
+pub struct ChangeRegister(pub &'static str);
+
 /// Brings a view to the front.
 #[derive(Action, Clone, PartialEq)]
 #[action(namespace = rustghidra, no_json)]
@@ -103,18 +176,22 @@ const CODE: Option<&str> = Some("Listing || Graph || Decompiler");
 const ASSEMBLY: Option<&str> = Some("Listing || Graph");
 const LISTING: Option<&str> = Some("Listing");
 const DECOMPILER: Option<&str> = Some("Decompiler");
+/// Everywhere but in places to write in, for keys that would be missed there.
+const NOT_WRITING: Option<&str> = Some("!Input");
 
 fn standard_keys() -> Vec<KeyBinding> {
     let mut keys = common_keys();
     keys.extend([
         KeyBinding::new("ctrl-s", Save, ANYWHERE),
+        KeyBinding::new("ctrl-i", ImportFile, ANYWHERE),
         KeyBinding::new("alt-left", GoBack, ANYWHERE),
         KeyBinding::new("alt-right", GoForward, ANYWHERE),
         KeyBinding::new("l", Rename, CODE),
-        KeyBinding::new("p", PatchCode, ASSEMBLY),
         KeyBinding::new("shift-p", PatchBytes, ASSEMBLY),
-        KeyBinding::new("a", Analyze, ASSEMBLY),
+        KeyBinding::new("ctrl-shift-a", Analyze, ANYWHERE),
         KeyBinding::new("s", SplitVariable, DECOMPILER),
+        KeyBinding::new("ctrl-f", Find(Search::Text), CODE),
+        KeyBinding::new("f3", FindNext(None), ANYWHERE),
     ]);
     keys
 }
@@ -124,7 +201,6 @@ fn common_keys() -> Vec<KeyBinding> {
     vec![
         KeyBinding::new("ctrl-n", NewProject, ANYWHERE),
         KeyBinding::new("ctrl-o", OpenProject, ANYWHERE),
-        KeyBinding::new("ctrl-i", ImportFile, ANYWHERE),
         KeyBinding::new("ctrl-g", GoTo, ANYWHERE),
         KeyBinding::new("ctrl-z", Undo, CODE),
         KeyBinding::new("ctrl-y", Redo, CODE),
@@ -133,9 +209,34 @@ fn common_keys() -> Vec<KeyBinding> {
         KeyBinding::new("y", SetType, CODE),
         KeyBinding::new("x", ShowReferences, CODE),
         KeyBinding::new("space", ToggleGraph, ASSEMBLY),
+        KeyBinding::new("c", MakeCode, ASSEMBLY),
+        KeyBinding::new("u", Undefine, ASSEMBLY),
+        KeyBinding::new("p", MakeFunction, ASSEMBLY),
+        KeyBinding::new("d", MakeData(None), ASSEMBLY),
+        KeyBinding::new("o", MakeData(Some("offset")), ASSEMBLY),
+        KeyBinding::new("a", MakeString, ASSEMBLY),
+        KeyBinding::new("shift-8", MakeArray, ASSEMBLY),
+        KeyBinding::new("*", MakeArray, ASSEMBLY),
+        KeyBinding::new("h", WriteNumber("toggle"), CODE),
+        KeyBinding::new("q", WriteNumber("hex"), ASSEMBLY),
+        KeyBinding::new("b", WriteNumber("binary"), ASSEMBLY),
+        KeyBinding::new("r", WriteNumber("character"), CODE),
+        KeyBinding::new("ctrl-alt-k", PatchCode, ASSEMBLY),
+        KeyBinding::new("alt-t", Find(Search::Text), ANYWHERE),
+        KeyBinding::new("alt-b", Find(Search::Bytes), ANYWHERE),
+        KeyBinding::new("alt-i", Find(Search::Number), ANYWHERE),
+        KeyBinding::new("f2", ToggleBreakpoint, CODE),
+        KeyBinding::new("f9", StartOrContinue, ANYWHERE),
+        KeyBinding::new("ctrl-f2", TerminateProcess, ANYWHERE),
+        KeyBinding::new("f7", StepInto, ANYWHERE),
+        KeyBinding::new("f8", StepOver, ANYWHERE),
+        KeyBinding::new("ctrl-f7", StepOut, ANYWHERE),
+        KeyBinding::new("f4", RunToCursor, CODE),
         KeyBinding::new(";", EditComment, ASSEMBLY),
         KeyBinding::new("f", ToggleFold, DECOMPILER),
         KeyBinding::new("shift-f", FoldAll, DECOMPILER),
+        KeyBinding::new("up", CursorUp, Some("Chooser > Input")),
+        KeyBinding::new("down", CursorDown, Some("Chooser > Input")),
         KeyBinding::new("up", CursorUp, LISTING),
         KeyBinding::new("down", CursorDown, LISTING),
         KeyBinding::new("pageup", PageUp, LISTING),
@@ -146,9 +247,12 @@ fn common_keys() -> Vec<KeyBinding> {
 /// Menus show the last key of an action, so the best known one comes last.
 fn ida_keys() -> Vec<KeyBinding> {
     let show = |key, view| KeyBinding::new(key, Show(view), ANYWHERE);
+    let choose = |key, kind| KeyBinding::new(key, Choose(kind), ANYWHERE);
     let mut keys = common_keys();
     keys.extend([
         KeyBinding::new("ctrl-w", Save, ANYWHERE),
+        KeyBinding::new("alt-x", Quit, ANYWHERE),
+        KeyBinding::new("alt-f3", CloseView, ANYWHERE),
         KeyBinding::new("escape", GoBack, CODE),
         KeyBinding::new("ctrl-enter", GoForward, CODE),
         KeyBinding::new("n", Rename, CODE),
@@ -159,8 +263,13 @@ fn ida_keys() -> Vec<KeyBinding> {
         KeyBinding::new(":", EditComment, ASSEMBLY),
         KeyBinding::new(";", EditComment, ASSEMBLY),
         KeyBinding::new("tab", ToggleCode, CODE),
-        KeyBinding::new("ctrl-alt-k", PatchCode, ASSEMBLY),
-        KeyBinding::new("f2", PatchBytes, ASSEMBLY),
+        KeyBinding::new("f2", PatchBytes, Some("Hex")),
+        KeyBinding::new("ctrl-t", FindNext(Some(Search::Text)), NOT_WRITING),
+        KeyBinding::new("ctrl-b", FindNext(Some(Search::Bytes)), NOT_WRITING),
+        KeyBinding::new("ctrl-i", FindNext(Some(Search::Number)), NOT_WRITING),
+        KeyBinding::new("alt-c", FindNext(Some(Search::Code)), NOT_WRITING),
+        KeyBinding::new("ctrl-d", FindNext(Some(Search::Data)), NOT_WRITING),
+        KeyBinding::new("ctrl-u", FindNext(Some(Search::Unexplored)), NOT_WRITING),
         KeyBinding::new("shift-s", SplitVariable, DECOMPILER),
         KeyBinding::new("shift-f2", NewScript, ANYWHERE),
         KeyBinding::new("insert", NewType, CODE),
@@ -171,10 +280,13 @@ fn ida_keys() -> Vec<KeyBinding> {
         show("shift-f4", View::Table(TableKind::Symbols)),
         show("shift-f7", View::Table(TableKind::Segments)),
         show("shift-f12", View::Table(TableKind::Strings)),
-        show("ctrl-p", View::Table(TableKind::Functions)),
-        show("ctrl-l", View::Table(TableKind::Symbols)),
-        show("ctrl-s", View::Table(TableKind::Segments)),
-        show("ctrl-e", View::Table(TableKind::Exports)),
+        show("ctrl-alt-b", View::Table(TableKind::Breakpoints)),
+        show("ctrl-alt-s", View::Table(TableKind::Calls)),
+        show("ctrl-alt-p", View::Table(TableKind::Patches)),
+        choose("ctrl-p", TableKind::Functions),
+        choose("ctrl-l", TableKind::Symbols),
+        choose("ctrl-s", TableKind::Segments),
+        choose("ctrl-e", TableKind::Exports),
     ]);
     keys
 }

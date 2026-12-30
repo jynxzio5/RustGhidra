@@ -196,7 +196,7 @@ final class PatchTools {
 	}
 
 	/** Where a byte is in the file the program was imported from, or -1. */
-	private static long fileOffset(Program program, Address address) {
+	static long fileOffset(Program program, Address address) {
 		Memory memory = program.getMemory();
 		List<FileBytes> files = memory.getAllFileBytes();
 		AddressSourceInfo source = memory.getAddressSourceInfo(address);

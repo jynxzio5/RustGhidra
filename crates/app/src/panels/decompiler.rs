@@ -4,7 +4,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use engine::{CodeLine, CodeToken, Decompiled, FunctionPlace};
+use engine::{CodeLine, CodeToken, Decompiled, FunctionPlace, TokenColor};
 use gpui::{
     AnyElement, AppContext, Context, Entity, FocusHandle, InteractiveElement, IntoElement,
     MouseButton, MouseDownEvent, ParentElement, Render, ScrollStrategy, SharedString, Styled, Task,
@@ -16,10 +16,11 @@ use gpui_component::{
 use serde::Serialize;
 use serde_json::json;
 
-use super::{ROW_HEIGHT, dock_panel, empty, listing::mono};
+use super::{ROW_HEIGHT, dock_panel, empty, footer, listing::mono};
 use crate::{
     actions::{
-        CopyAddress, FoldAll, Rename, SetType, ShowReferences, SplitVariable, ToggleFold, UnfoldAll,
+        CopyAddress, FoldAll, Rename, RunToCursor, SetType, ShowReferences, SplitVariable,
+        ToggleBreakpoint, ToggleFold, UnfoldAll, WriteNumber,
     },
     folding::Folding,
     palette::Palette,
@@ -95,10 +96,11 @@ struct GivenUp {
 
 dock_panel!(DecompilerPanel, "decompiler", |this, cx| {
     let title = View::Decompiler.title(Style::of(cx));
-    match this.function_name() {
+    let title = match this.function_name() {
         Some(name) if Style::of(cx) == Style::Standard => format!("{title}: {name}"),
         _ => title.to_string(),
-    }
+    };
+    (View::Decompiler, title)
 });
 
 impl DecompilerPanel {
@@ -116,6 +118,8 @@ impl DecompilerPanel {
             _ => {}
         })
         .detach();
+        let debugging = session.read(cx).debugging.clone();
+        cx.observe(&debugging, |_, _, cx| cx.notify()).detach();
         Self {
             session,
             focus: cx.focus_handle(),
@@ -483,18 +487,37 @@ impl DecompilerPanel {
 
     fn render_line(&self, index: usize, line: &CodeLine, cx: &mut Context<Self>) -> AnyElement {
         let colors = Palette::get();
-        let at_cursor = self
-            .session
-            .read(cx)
+        let session = self.session.read(cx);
+        let at_cursor = session
             .cursor()
             .is_some_and(|address| line_is_at(line, address));
+        let debugging = session.debugging.read(cx);
+        let runs = debugging
+            .instruction()
+            .is_some_and(|address| line_is_at(line, &address));
+        let stops = debugging
+            .breakpoints()
+            .any(|address| line_is_at(line, address));
+        let color = match () {
+            () if runs => Some(colors.instruction_line),
+            () if stops => Some(colors.breakpoint_line),
+            () => at_cursor.then_some(colors.cursor_line),
+        };
+        let mark = div().size(px(7.)).rounded_full();
         h_flex()
             .h(ROW_HEIGHT)
             .whitespace_nowrap()
-            .when(at_cursor, |line| line.bg(colors.cursor_line))
+            .when_some(color, |line, color| line.bg(color))
             .child(
                 div()
-                    .w(px(44.))
+                    .w(px(12.))
+                    .pl_1()
+                    .flex_none()
+                    .children(stops.then(|| mark.bg(colors.breakpoint))),
+            )
+            .child(
+                div()
+                    .w(px(36.))
                     .flex_none()
                     .pr_3()
                     .text_right()
@@ -580,6 +603,7 @@ impl DecompilerPanel {
 fn line_is_at(line: &CodeLine, address: &str) -> bool {
     line.tokens
         .iter()
+        .filter(|token| token.color != TokenColor::Comment)
         .any(|token| token.address.as_deref() == Some(address))
 }
 
@@ -638,6 +662,12 @@ impl Render for DecompilerPanel {
         let warning = self.code.as_ref().filter(|_| !waits);
         let warning = warning.and_then(|code| code.warning.clone());
         let panel = cx.entity();
+        let code = self.code.as_ref().filter(|_| Style::of(cx) == Style::Ida);
+        let position = code.zip(self.session.read(cx).cursor());
+        let position = position.map(|(code, address)| {
+            let line = self.line.map_or(1, |line| line + 1);
+            format!("{}:{line} ({})", code.name, address.to_uppercase())
+        });
         div()
             .id("decompiler")
             .key_context("Decompiler")
@@ -674,14 +704,17 @@ impl Render for DecompilerPanel {
                     .when(self.working.is_some() && slow.is_none(), |d| d.opacity(0.6))
                     .child(content),
             )
+            .children(position.map(|text| footer(text, cx)))
             .context_menu(move |menu, _, cx| {
+                let target = panel.read(cx).target();
                 let splits = matches!(
-                    panel.read(cx).target(),
+                    target,
                     Some(Target::Variable {
                         splits_at: Some(_),
                         ..
                     })
                 );
+                let is_number = matches!(target, Some(Target::Number(_)));
                 menu.menu("Rename", Box::new(Rename))
                     .menu("Set type or signature", Box::new(SetType))
                     .menu_with_enable(
@@ -689,6 +722,15 @@ impl Render for DecompilerPanel {
                         Box::new(SplitVariable),
                         splits,
                     )
+                    .menu_with_enable(
+                        "Decimal or hexadecimal",
+                        Box::new(WriteNumber("toggle")),
+                        is_number,
+                    )
+                    .menu_with_enable("Character", Box::new(WriteNumber("character")), is_number)
+                    .separator()
+                    .menu("Breakpoint", Box::new(ToggleBreakpoint))
+                    .menu("Run to cursor", Box::new(RunToCursor))
                     .separator()
                     .menu("Show references", Box::new(ShowReferences))
                     .menu("Copy address", Box::new(CopyAddress))

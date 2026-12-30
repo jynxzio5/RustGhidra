@@ -1,14 +1,16 @@
 use std::cmp::Ordering;
 
 use engine::{
-    DataType, DefinedString, Export, Function, Import, Patch, Rows, Script, Segment, Symbol, Xref,
+    DataType, DefinedString, Export, Found, Function, Import, Patch, Rows, Script, Segment, Symbol,
+    Xref,
 };
 use gpui::{
     Action, AnyElement, App, AppContext, Context, Entity, FocusHandle, InteractiveElement,
-    IntoElement, ParentElement, Render, SharedString, Styled, Task, Window, div, px,
+    IntoElement, ParentElement, Render, SharedString, Styled, Task, Window, div,
+    prelude::FluentBuilder, px,
 };
 use gpui_component::{
-    ActiveTheme, Disableable, Sizable, StyledExt,
+    ActiveTheme, Disableable, Icon, Sizable, StyledExt,
     button::Button,
     h_flex,
     input::{Input, InputEvent, InputState},
@@ -16,13 +18,14 @@ use gpui_component::{
 };
 use serde_json::json;
 
-use super::{dock_panel, empty, listing::mono};
+use super::{dock_panel, empty, footer, listing::mono};
 use crate::{
     actions::{
-        DeleteType, EditScript, EditType, NewScript, NewType, RevertPatch, RunScript,
-        SavePatchedFile, ShowCode,
+        Choice, DeleteType, EditScript, EditType, GoToMemory, NewScript, NewType, RevertPatch,
+        RunScript, SavePatchedFile, ShowCode,
     },
     address::{Address, Look},
+    debugging::read_hex,
     names::Word,
     session::{Session, SessionEvent},
     settings::{Settings, Style},
@@ -39,11 +42,28 @@ pub enum TableKind {
     Imports,
     Exports,
     References,
+    /// Everything that a search has found.
+    Found,
     Patches,
     Scripts,
+    // These are about a program that is being debugged.
+    Calls,
+    Threads,
+    Modules,
+    Breakpoints,
+    /// Programs that run now, to pick one.
+    Processes,
 }
 
 impl TableKind {
+    /// Whether its rows come from the debugger instead of the engine.
+    fn is_for_debugging(self) -> bool {
+        matches!(
+            self,
+            Self::Calls | Self::Threads | Self::Modules | Self::Breakpoints
+        )
+    }
+
     /// Column names and widths. The rows below have their cells in this order.
     fn columns(self, style: Style) -> &'static [(&'static str, f32)] {
         match (self, style) {
@@ -116,6 +136,22 @@ impl TableKind {
                 ("Function", 220.),
                 ("Text", 420.),
             ],
+            (Self::Found, _) => &[("Address", 150.), ("Function", 220.), ("Text", 620.)],
+            (Self::Calls, _) => &[("Address", 150.), ("Function", 420.)],
+            (Self::Threads, _) => &[
+                ("Now", 45.),
+                ("ID", 75.),
+                ("Address", 150.),
+                ("Place", 300.),
+            ],
+            (Self::Modules, _) => &[
+                ("Name", 170.),
+                ("Base", 150.),
+                ("Size", 90.),
+                ("Path", 520.),
+            ],
+            (Self::Breakpoints, _) => &[("Address", 150.), ("Place", 420.)],
+            (Self::Processes, _) => &[("ID", 80.), ("Name", 420.)],
             (Self::Patches, _) => &[
                 ("Address", 150.),
                 ("Original", 200.),
@@ -358,6 +394,25 @@ fn script_row(s: Script) -> Row {
     )
 }
 
+fn found_row(f: Found, look: Look) -> Row {
+    Row::new(
+        &f.address,
+        vec![
+            text(look.address(&f.address)),
+            text(f.function.unwrap_or_default()),
+            text(f.text),
+        ],
+    )
+}
+
+fn process_row(process: debugger::Process) -> Row {
+    let id = process.id.to_string();
+    Row::new(
+        &id,
+        vec![Cell::Number(process.id.into()), text(process.name)],
+    )
+}
+
 struct Delegate {
     kind: TableKind,
     style: Style,
@@ -428,7 +483,17 @@ impl TableDelegate for Delegate {
             .shown
             .get(row)
             .map(|&row| self.rows[row].cells[column].text());
-        div().truncate().child(cell.unwrap_or_default())
+        let icon = match self.kind {
+            TableKind::Functions => Some("icons/square-function.svg"),
+            TableKind::Imports => Some("icons/arrow-down-to-line.svg"),
+            TableKind::Exports => Some("icons/arrow-up-from-line.svg"),
+            _ => None,
+        };
+        let icon = icon.filter(|_| column == 0 && self.style == Style::Ida);
+        h_flex()
+            .gap_1()
+            .children(icon.map(|icon| Icon::default().path(icon).xsmall()))
+            .child(div().truncate().child(cell.unwrap_or_default()))
     }
 }
 
@@ -443,18 +508,28 @@ pub struct TablePanel {
     subject: Option<SharedString>,
     /// The address or path of the selected row.
     selected: Option<SharedString>,
+    /// Whether it is in a dialog where someone picks a row.
+    is_chooser: bool,
     load: Option<Task<()>>,
 }
 
 dock_panel!(TablePanel, "table", |this, cx| {
-    let title = View::Table(this.table.read(cx).delegate().kind).title(Style::of(cx));
-    match &this.subject {
+    let view = View::Table(this.table.read(cx).delegate().kind);
+    let title = view.title(Style::of(cx));
+    let title = match &this.subject {
         Some(subject) => format!(
             "{title} to {}",
             this.session.read(cx).look(cx).address(subject)
         ),
+        None if view == View::Table(TableKind::Found) => {
+            match this.session.read(cx).found.text.as_ref() {
+                "" => title.to_string(),
+                text => format!("{title} of: {}", text.chars().take(24).collect::<String>()),
+            }
+        }
         None => title.to_string(),
-    }
+    };
+    (view, title)
 });
 
 impl TablePanel {
@@ -483,9 +558,15 @@ impl TablePanel {
             // Scripts do not depend on the program, and a run should not undo the selection.
             SessionEvent::ProgramChanged if kind != TableKind::Scripts => this.reload(cx),
             SessionEvent::ScriptsChanged if kind == TableKind::Scripts => this.reload(cx),
+            SessionEvent::Found if kind == TableKind::Found => this.reload(cx),
             _ => {}
         })
         .detach();
+        if kind.is_for_debugging() {
+            let debugging = session.read(cx).debugging.clone();
+            cx.observe(&debugging, |this, _, cx| this.reload(cx))
+                .detach();
+        }
         cx.observe_global::<Settings>(Self::use_style).detach();
         cx.subscribe_in(&table, window, |this, table, event, window, cx| {
             let (TableEvent::SelectRow(row) | TableEvent::DoubleClickedRow(row)) = event else {
@@ -498,6 +579,14 @@ impl TablePanel {
             let place = delegate.rows[row].address.clone();
             let opens = matches!(event, TableEvent::DoubleClickedRow(_));
             let style = delegate.style;
+            if this.is_chooser {
+                this.selected = Some(place);
+                if opens {
+                    window.dispatch_action(Box::new(Choice), cx);
+                }
+                cx.notify();
+                return;
+            }
             match delegate.kind {
                 TableKind::Types if opens => {
                     window.dispatch_action(Box::new(EditType(place.to_string())), cx);
@@ -505,7 +594,23 @@ impl TablePanel {
                 TableKind::Scripts if opens => {
                     window.dispatch_action(Box::new(EditScript(place.to_string())), cx);
                 }
-                TableKind::Types | TableKind::Scripts => {}
+                TableKind::Threads if opens => {
+                    if let Ok(id) = place.parse() {
+                        let debugging = this.session.read(cx).debugging.read(cx);
+                        debugging.with(|debugger| debugger.select_thread(id));
+                    }
+                }
+                TableKind::Calls | TableKind::Modules if opens => {
+                    if let Some(memory) = read_hex(&place) {
+                        window.dispatch_action(Box::new(GoToMemory(memory)), cx);
+                    }
+                }
+                TableKind::Types
+                | TableKind::Scripts
+                | TableKind::Threads
+                | TableKind::Calls
+                | TableKind::Modules
+                | TableKind::Processes => {}
                 // Tables are in front of the code in the IDA style, so only a double click goes
                 // there.
                 _ if style == Style::Ida && !opens => {}
@@ -528,11 +633,9 @@ impl TablePanel {
                 this.table.update(cx, |table, cx| {
                     table.delegate_mut().filter = value;
                     table.delegate_mut().refresh();
-                    table.clear_selection(cx);
                     cx.notify();
                 });
-                this.selected = None;
-                cx.notify();
+                this.select_none(cx);
             }
         })
         .detach();
@@ -546,8 +649,52 @@ impl TablePanel {
             error: None,
             subject: None,
             selected: None,
+            is_chooser: false,
             load: None,
         }
+    }
+
+    /// A list for a dialog.
+    pub fn chooser(
+        kind: TableKind,
+        subject: Option<SharedString>,
+        session: Entity<Session>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut this = Self::new(kind, session, window, cx);
+        this.is_chooser = true;
+        this.subject = subject;
+        this.reload(cx);
+        this
+    }
+
+    /// Puts the keyboard in the field that filters the list.
+    pub fn focus_filter(&self, window: &mut Window, cx: &mut App) {
+        self.filter
+            .update(cx, |filter, cx| filter.focus(window, cx));
+    }
+
+    /// What someone has picked: the selected row, or the first one if there is none.
+    pub fn choice(&self, cx: &App) -> Option<SharedString> {
+        let delegate = self.table.read(cx).delegate();
+        let first = || Some(delegate.rows[*delegate.shown.first()?].address.clone());
+        self.selected.clone().or_else(first)
+    }
+
+    /// Goes some rows up or down, for the arrow keys while someone writes a filter.
+    pub fn move_choice(&mut self, by: isize, cx: &mut Context<Self>) {
+        self.table.update(cx, |table, cx| {
+            let count = table.delegate().shown.len();
+            if count > 0 {
+                let row = match table.selected_row() {
+                    Some(row) => row.saturating_add_signed(by).min(count - 1),
+                    None => 0,
+                };
+                table.set_selected_row(row, cx);
+                table.scroll_to_row(row, cx);
+            }
+        });
     }
 
     /// Has the columns of the style that the settings say. The rows for them come from the engine
@@ -581,7 +728,84 @@ impl TablePanel {
         cx.notify();
     }
 
+    /// The rows about the program that is being debugged.
+    fn debugging_rows(&self, kind: TableKind, cx: &App) -> Vec<Row> {
+        let session = self.session.read(cx);
+        let (look, debugging) = (session.look(cx), session.debugging.read(cx));
+        if kind == TableKind::Breakpoints {
+            let rows = debugging.breakpoints().map(|address| {
+                let is_here = debugging.instruction().as_deref() == Some(address.as_ref());
+                let state = if is_here {
+                    "The program is here"
+                } else {
+                    "Enabled"
+                };
+                Row::new(address, vec![text(look.address(address)), text(state)])
+            });
+            return rows.collect();
+        }
+        let Some(stop) = debugging.stop() else {
+            return Vec::new();
+        };
+        let digits = debugging.bits as usize / 4;
+        let hex = |value: u64| text(format!("{value:0digits$X}"));
+        match kind {
+            TableKind::Calls => stop
+                .calls
+                .iter()
+                .map(|call| {
+                    let cells = vec![hex(call.address), text(debugging.place(call))];
+                    Row::new(&format!("{:x}", call.address), cells)
+                })
+                .collect(),
+            TableKind::Threads => stop
+                .threads
+                .iter()
+                .map(|thread| {
+                    let shown = if thread.id == stop.thread { "➔" } else { "" };
+                    Row::new(
+                        &thread.id.to_string(),
+                        vec![
+                            text(shown),
+                            Cell::Number(thread.id.into()),
+                            hex(thread.place.address),
+                            text(debugging.place(&thread.place)),
+                        ],
+                    )
+                })
+                .collect(),
+            TableKind::Modules => stop
+                .modules
+                .iter()
+                .map(|module| {
+                    let file = module.file.as_ref().map(|file| file.display().to_string());
+                    Row::new(
+                        &format!("{:x}", module.base),
+                        vec![
+                            text(module.name.clone()),
+                            hex(module.base),
+                            Cell::Number(module.size),
+                            text(file.unwrap_or_default()),
+                        ],
+                    )
+                })
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
     fn reload(&mut self, cx: &mut Context<Self>) {
+        let kind = self.table.read(cx).delegate().kind;
+        if kind.is_for_debugging() {
+            let rows = self.debugging_rows(kind, cx);
+            self.set_rows(rows, false, cx);
+            return;
+        }
+        if kind == TableKind::Processes {
+            let rows = debugger::processes().map(|all| all.into_iter().map(process_row).collect());
+            self.set_rows(rows.unwrap_or_default(), false, cx);
+            return;
+        }
         if self.session.read(cx).program.is_none() {
             self.load = None;
             self.set_rows(Vec::new(), false, cx);
@@ -589,7 +813,19 @@ impl TablePanel {
         }
         let look = self.session.read(cx).look(cx);
         let none = json!({});
-        match self.table.read(cx).delegate().kind {
+        match kind {
+            TableKind::Found => {
+                let found = &self.session.read(cx).found;
+                let rows = found.rows.iter().cloned().map(|f| found_row(f, look));
+                let (rows, truncated) = (rows.collect(), found.truncated);
+                self.set_rows(rows, truncated, cx);
+            }
+            // Handled above.
+            TableKind::Calls
+            | TableKind::Threads
+            | TableKind::Modules
+            | TableKind::Breakpoints
+            | TableKind::Processes => {}
             TableKind::Functions => {
                 self.fetch("functions", none, move |f| function_row(f, look), cx);
             }
@@ -642,12 +878,24 @@ impl TablePanel {
     fn set_rows(&mut self, rows: Vec<Row>, truncated: bool, cx: &mut Context<Self>) {
         self.truncated = truncated;
         self.error = None;
-        self.selected = None;
         self.table.update(cx, |table, cx| {
             table.delegate_mut().rows = rows;
             table.delegate_mut().refresh();
-            table.clear_selection(cx);
             cx.notify();
+        });
+        self.select_none(cx);
+    }
+
+    /// Forgets the selected row after the rows have changed. A dialog has the first one selected.
+    fn select_none(&mut self, cx: &mut Context<Self>) {
+        self.selected = None;
+        let first = self.is_chooser && !self.table.read(cx).delegate().shown.is_empty();
+        self.table.update(cx, |table, cx| {
+            if first {
+                table.set_selected_row(0, cx);
+            } else {
+                table.clear_selection(cx);
+            }
         });
         cx.notify();
     }
@@ -710,15 +958,17 @@ impl Render for TablePanel {
             empty(error.clone(), cx).into_any_element()
         } else if total == 0 {
             let hint = match (delegate.kind, delegate.style) {
+                (TableKind::Processes, _) => "Nothing here",
                 _ if !open => "Open a program first",
                 (TableKind::References, _) if self.subject.is_none() => {
                     "Press X in the code to see what refers to the cursor"
                 }
-                (TableKind::Patches, Style::Standard) => {
-                    "Press P in the listing to change an instruction"
-                }
-                (TableKind::Patches, Style::Ida) => {
-                    "Press Ctrl+Alt+K in the code to change an instruction"
+                (TableKind::References, _) if self.is_chooser => "Nothing refers to this",
+                (TableKind::Patches, _) => "Press Ctrl+Alt+K in the code to change an instruction",
+                (TableKind::Breakpoints, _) => "Press F2 in the code to set a breakpoint",
+                (TableKind::Found, _) => "Press Alt+T for a text, or Alt+B for bytes",
+                (TableKind::Calls | TableKind::Threads | TableKind::Modules, _) => {
+                    "This has something while a program that is being debugged stands still"
                 }
                 _ => "Nothing here",
             };
@@ -729,12 +979,26 @@ impl Render for TablePanel {
                 .bordered(false)
                 .into_any_element()
         };
+        let ida = delegate.style == Style::Ida;
+        let line = self.table.read(cx).selected_row().map_or(0, |row| row + 1);
+        // IDA says below a list where someone is in it.
+        let position = ida.then(|| {
+            let name = self.selected.as_ref().filter(|_| line > 0).map(|_| {
+                let delegate = self.table.read(cx).delegate();
+                let row = delegate.shown.get(line - 1).map(|&row| &delegate.rows[row]);
+                row.map_or_else(String::new, |row| format!(", /{}", row.cells[0].text()))
+            });
+            format!("Line {line} of {shown}{}", name.unwrap_or_default())
+        });
         div()
             .track_focus(&self.focus)
             .size_full()
-            .v_flex()
+            .when(ida, |panel| panel.flex().flex_col_reverse())
+            .when(!ida, |panel| panel.v_flex())
+            .children(position.map(|text| footer(text, cx)))
             .child(
                 h_flex()
+                    .flex_none()
                     .p_1()
                     .gap_2()
                     .child(

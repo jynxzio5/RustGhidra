@@ -11,7 +11,7 @@
 [![Licence](https://img.shields.io/github/license/jynxzio5/rustGhidra?label=licence&color=257de0)](LICENSE)
 
 [Download](#download) · [What it does](#what-it-does) · [Speed](#speed) ·
-[IDA style](#ida-style) · [AI agents](#for-ai-agents) ·
+[IDA style](#ida-style) · [Debugger](#debugger) · [AI agents](#for-ai-agents) ·
 [Languages](#what-is-written-in-what) · [Build it yourself](#build-it-yourself)
 
 </div>
@@ -35,6 +35,9 @@ menu. Every push to `main` publishes a new version for Windows and Linux.
 - Decompiler with clickable functions and variables, which also finishes very large functions
 - C code also for functions with broken instructions, as in packed programs, for the `switch`es of
   debug builds, and with SSE instructions that Ghidra gets wrong
+- Turn bytes into code, functions, data, strings and arrays by hand, and back into bytes
+- Search the whole program for text, bytes with unknown parts such as `48 8b ?? 05`, and numbers
+- A [debugger](#debugger) for Windows programs, with breakpoints, steps, registers and the stack
 - Structures, enums and other types, edited as C
 - Functions, symbols, strings, segments, imports, exports, references and bytes, with filters
 - An [IDA style](#ida-style) for people who are used to IDA: its layout, window names, shortcuts, and
@@ -101,7 +104,7 @@ itself. The window does not have to be open.
 | `list_functions`, `decompile`, `disassemble`, `read_memory` | Read code, many functions in one call |
 | `search`, `find_bytes` | Search names, strings, comments, assembly, decompiled C and bytes |
 | `references`, `call_graph` | Follow what uses what |
-| `edit`, `define_types`, `list_types`, `undo` | Rename, retype, split variables, name numbers, comment, add structures and patch code, in batches |
+| `edit`, `define_types`, `list_types`, `undo` | Rename, retype, split variables, name numbers, comment, make or undo code and functions, add structures and patch code, in batches |
 | `recover_classes` | Find the classes of a C++ program and name the functions in virtual calls |
 | `save_patched_file` | Write a copy of the program with the patches in it |
 | `save_bytes` | Write a file that is inside the program, or any other range of bytes, to a file |
@@ -112,7 +115,7 @@ Agents keep their work in their own projects, in `%LOCALAPPDATA%\rustGhidra\proj
 `~/.local/share/rustGhidra/projects` on Linux. Open one in the app to see what an agent found, or
 give an agent the path of your own project. Only one of them can have a project open at a time. The
 server never changes the original program file, runs the program or opens a network port. Only a
-script could do that.
+script could do that. The debugger is only in the window, where you start it yourself.
 
 ## Shortcuts
 
@@ -122,11 +125,31 @@ script could do that.
 | Ctrl+I | Import a file | Alt+Left / Alt+Right | Back / forward |
 | Ctrl+S | Save | L | Rename, or add a label |
 | Ctrl+Z / Ctrl+Y | Undo / redo | Y | Set a type or signature |
-| A | Analyze | ; | Comment |
-| Space | Listing or graph | X | Show references |
-| P | Patch an instruction | Shift+P | Patch bytes |
+| Space | Listing or graph | ; | Comment |
+| Ctrl+Shift+A | Analyze | X | Show references |
+| Ctrl+Alt+K | Patch an instruction | Shift+P | Patch bytes |
 | F | Fold a block of C code | Shift+F | Fold all blocks |
-| S | Split a variable | | |
+| S | Split a variable | Ctrl+F or Alt+T | Search for text |
+| Alt+B / Alt+I | Search for bytes / a number | F3 | Next place that was searched for |
+
+These say what the bytes at the cursor are, in both styles:
+
+| Key | Action | Key | Action |
+| --- | --- | --- | --- |
+| C | Code | U | Nothing: undefine it |
+| P | A function | A | A string |
+| D | Data. Again for the next size | O | An address |
+| * | An array | H | A number as decimal or hexadecimal |
+| Q / B | A number as hexadecimal / binary | R | A number as a character |
+
+And these are for the [debugger](#debugger), also in both styles:
+
+| Key | Action | Key | Action |
+| --- | --- | --- | --- |
+| F9 | Start or continue | F2 | Set or remove a breakpoint |
+| F7 | Step into | F8 | Step over |
+| Ctrl+F7 | Run until the function returns | F4 | Run to the cursor |
+| Ctrl+F2 | End the program | | |
 
 The [IDA style](#ida-style) has keys of its own.
 
@@ -140,10 +163,13 @@ Choose View > IDA style to switch it on or off. The app remembers it.
 
 | Assembly | C code |
 | --- | --- |
-| ![Assembly in the IDA style. All views are tabs, and a strip above them shows the whole program](docs/ida.png) | ![C code in the IDA style, with names such as a1 and v5](docs/ida-code.png) |
+| ![The graph of a function in the IDA style, with the toolbar, the strip that shows the whole program, the functions and the graph overview](docs/ida.png) | ![C code in the IDA style, with names such as a1 and v5](docs/ida-code.png) |
 
-- The views are tabs next to a list of functions, with names such as IDA View-A, Pseudocode-A, Hex
-  View-1 and Local Types. A strip above them shows the whole program, and a click goes there
+- The menus, the toolbar and the windows are where IDA has them. The views are tabs next to the
+  functions and the graph overview, with names such as IDA View-A, Pseudocode-A, Hex View-1 and
+  Local Types. A strip above them shows the whole program, and a click goes there
+- While you debug, the windows change to IDA View-RIP, General registers, Stack view, Modules,
+  Threads and Hex View-1, and change back afterwards
 - Things without a name are called `sub_401000`, `loc_401020` or `dword_403000`, and assembly looks
   like `mov eax, [rbp+var_18]`
 - C code has variables such as `a1` and `v5`, types such as `__int64` and `_DWORD`, and says where a
@@ -164,16 +190,44 @@ instructions the way they are shown.
 | Shift+F12 | Strings | Shift+F7 or Ctrl+S | Segments |
 | Shift+F3 or Ctrl+P | Functions | Shift+F4 or Ctrl+L | Names |
 | Ctrl+E | Exports | Shift+F1 or Shift+F9 | Local Types |
-| Ctrl+Alt+K | Patch an instruction | F2 | Patch bytes |
+| Alt+T / Ctrl+T | Search for text / next | Alt+B / Ctrl+B | Search for bytes / next |
+| Alt+I / Ctrl+I | Search for a number / next | Alt+C / Ctrl+D / Ctrl+U | Next code / data / unexplored |
+| Ctrl+Alt+K | Patch an instruction | F2 in the hex view | Patch bytes |
+| Ctrl+Alt+B | Breakpoints | Ctrl+Alt+P | Patched bytes |
 | Shift+S | Split a variable | Insert | New type |
-| Shift+F2 | New script | Ctrl+Z / Ctrl+Y | Undo / redo |
+| Shift+F2 | New script | Alt+F3 | Close the window |
+
+The keys C, U, P, D, A, O, *, H and those of the debugger are under [Shortcuts](#shortcuts), because
+they are the same in both styles. Ctrl+P, Ctrl+S, Ctrl+L and Ctrl+E open a list to choose from, and
+Shift with a function key opens the window.
+
+What an IDA user will miss: rustGhidra cannot open IDA databases and has no IDAPython. Its scripts
+are those of [Ghidra](#scripts).
 
 rustGhidra has nothing to do with IDA or its maker, Hex-Rays, and contains nothing from them.
+
+## Debugger
+
+![A program that is being debugged, with its code, registers, modules, stack and memory](docs/debugger.png)
+
+Set breakpoints with F2 in the assembly or the C code and press F9. The debugger runs the program for
+real, with everything it does to your computer, so it asks first. Use a virtual machine for programs
+you do not trust. You can also attach to a program that is already running, and leave it running when
+you are done.
+
+When the program stops, the code follows it. You see the registers, the stack, the calls that led
+there, the threads and the modules, and the hex view shows the memory of the program. Registers can
+be changed. The listing keeps the addresses of the file, even when Windows has put the program
+somewhere else in memory.
+
+It debugs 64-bit and 32-bit Windows programs and works only in the Windows version. There are no
+hardware breakpoints and no breakpoints with conditions yet.
 
 ## Cleaning up C code
 
 L also works on a number in the C code: call it `MAX_LENGTH`, or write it another way, such as `64`,
-`0x40` or `'@'`. An empty name brings the number back.
+`0x40` or `'@'`. An empty name brings the number back. H switches between decimal and hexadecimal at
+once, also in the assembly.
 
 Compilers use the same register for things that have nothing to do with each other, and then they can
 end up as one variable. Click it in one place and press S to give it a name of its own there.
@@ -183,7 +237,7 @@ the analysis. This runs a script of Ghidra that makes a type for each class and 
 
 ## Patching
 
-Press P on an instruction and write what should be there instead. Several instructions go on one line
+Press Ctrl+Alt+K on an instruction and write what should be there instead. Several instructions go on one line
 with a semicolon between them, and room that is left over is filled with NOPs. Patched bytes are red
 in the listing. The Patches tab lists them, takes single ones back and saves a patched copy of the
 program. The original file is never changed. A copy no longer has a valid digital signature.
@@ -239,6 +293,7 @@ in Ghidra's own tests.
 | `crates/app` | The window, panels, menus and shortcuts |
 | `crates/mcp` | The server for AI agents |
 | `crates/engine` | Starts the analysis engine and gives Rust typed access to it |
+| `crates/debugger` | Runs and stops Windows programs, and reads their memory |
 | `bridge` | The Java side of that connection |
 | `decompiler` | Our changes to Ghidra's decompiler: patches, and files of our own |
 | `scripts` | Prepares the engine, makes the packages and draws the pictures above |

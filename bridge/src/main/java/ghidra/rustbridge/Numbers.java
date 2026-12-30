@@ -193,6 +193,40 @@ final class Numbers {
 			EquateSymbol.convertName(text, 0) == EquateSymbol.FORMAT_DEFAULT;
 	}
 
+	/**
+	 * {@return a number written in another way}
+	 * @param value the number without a sign
+	 * @param bits how large it is
+	 * @param negative whether it is one less than zero
+	 * @param now how it is written now
+	 * @param wanted how it should be: toggle, hex, decimal, binary or character
+	 * @throws BridgeException if it is not possible
+	 */
+	static String written(long value, int bits, boolean negative, String now, String wanted)
+			throws BridgeException {
+		long small = bits >= 64 ? value : value & (1L << bits) - 1;
+		long shown = negative ? -(small << 64 - bits >> 64 - bits) : small;
+		String sign = negative ? "-" : "";
+		return switch (wanted.equals("toggle") ? now.contains("0x") ? "decimal" : "hex" : wanted) {
+			case "hex" -> sign + hex(shown);
+			case "decimal" -> sign + Long.toUnsignedString(shown);
+			case "binary" -> sign + Long.toBinaryString(shown) + "b";
+			case "character" -> {
+				if (small < ' ' || small > '~') {
+					throw new BridgeException("rejected", "There is no character for " + hex(small));
+				}
+				yield "'" + (char) small + "'";
+			}
+			default -> throw new BridgeException("bad_request", "There is no format " + wanted);
+		};
+	}
+
+	/** {@return a number in the C code written in another way, so that it can be its name} */
+	static String written(ClangToken token, Varnode number, String wanted) throws BridgeException {
+		boolean negative = token.getText().startsWith("-");
+		return written(number.getOffset(), 8 * number.getSize(), negative, token.getText(), wanted);
+	}
+
 	/** Reads a number the way it is written in C, or returns null. */
 	private static Long read(String text) {
 		if (text.matches("'[ -~]'")) {
@@ -203,7 +237,10 @@ final class Numbers {
 		try {
 			Long value = digits.matches("0x[0-9a-fA-F]+")
 					? Long.parseUnsignedLong(digits.substring(2), 16)
-					: digits.matches("0|[1-9][0-9]*") ? Long.parseUnsignedLong(digits) : null;
+					: digits.matches("0|[1-9][0-9]*") ? Long.parseUnsignedLong(digits)
+							: digits.matches("[01]+b")
+									? Long.parseUnsignedLong(digits.substring(0, digits.length() - 1), 2)
+									: null;
 			return value != null && negative ? Long.valueOf(-value) : value;
 		}
 		catch (NumberFormatException e) {

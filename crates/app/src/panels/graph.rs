@@ -2,7 +2,7 @@
 
 use std::{ops::Range, rc::Rc};
 
-use engine::{Branch, FunctionGraph, FunctionPlace, GraphBlock, ListingRow};
+use engine::{Branch, FunctionGraph, FunctionPlace, GraphBlock, ListingRow, RowKind};
 use gpui::{
     AnyElement, AppContext, Bounds, Context, Entity, FocusHandle, Hsla, InteractiveElement,
     IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, PathBuilder, Pixels,
@@ -17,9 +17,11 @@ use gpui_component::{
 };
 use serde_json::json;
 
-use super::{dock_panel, empty, listing::mono};
+use super::{
+    code_menu, dock_panel, empty, line_color,
+    listing::{mono, point_at},
+};
 use crate::{
-    actions::{CopyAddress, EditComment, PatchBytes, PatchCode, Rename, SetType, ShowReferences},
     graph_layout::{Layout, layout},
     palette::Palette,
     session::{Session, SessionEvent},
@@ -38,10 +40,10 @@ const ZOOMS: Range<f32> = 0.05..2.5;
 const MNEMONIC: usize = 8;
 const LONGEST_COMMENT: usize = 48;
 
-struct Shown {
+pub struct Shown {
     graph: FunctionGraph,
-    layout: Layout,
-    sizes: Vec<(f32, f32)>,
+    pub layout: Layout,
+    pub sizes: Vec<(f32, f32)>,
 }
 
 pub struct GraphPanel {
@@ -68,10 +70,11 @@ pub struct GraphPanel {
 
 dock_panel!(GraphPanel, "graph", |this, cx| {
     let title = View::Graph.title(Style::of(cx));
-    match &this.name {
+    let title = match &this.name {
         Some(name) if Style::of(cx) == Style::Standard => format!("{title}: {name}"),
         _ => title.to_string(),
-    }
+    };
+    (View::Graph, title)
 });
 
 impl GraphPanel {
@@ -96,6 +99,8 @@ impl GraphPanel {
             cx.notify();
         })
         .detach();
+        let debugging = session.read(cx).debugging.clone();
+        cx.observe(&debugging, |_, _, cx| cx.notify()).detach();
         Self {
             session,
             focus: cx.focus_handle(),
@@ -112,6 +117,26 @@ impl GraphPanel {
             reveal: None,
             dragged_from: None,
         }
+    }
+
+    pub fn drawing(&self) -> Option<Rc<Shown>> {
+        self.shown.clone()
+    }
+
+    /// How large it is drawn, and which part is in the top left corner.
+    pub fn view_state(&self) -> (f32, (f32, f32)) {
+        (self.zoom, self.corner)
+    }
+
+    /// Puts a place of the graph in the middle.
+    pub fn center_on(&mut self, x: f32, y: f32, cx: &mut Context<Self>) {
+        let (across, down) = self.view();
+        self.corner = (
+            x - (across.end - across.start) / 2.,
+            y - (down.end - down.start) / 2.,
+        );
+        self.stay_near();
+        cx.notify();
     }
 
     fn show_message(&mut self, message: Option<SharedString>) {
@@ -153,9 +178,14 @@ impl GraphPanel {
             .session
             .read(cx)
             .request::<FunctionGraph>("graph.function", params);
+        let style = Style::of(cx);
         let drawn = cx.background_spawn(async move {
             let graph = answer.await?;
-            let sizes: Vec<_> = graph.blocks.iter().map(|b| size(b, character)).collect();
+            let sizes: Vec<_> = graph
+                .blocks
+                .iter()
+                .map(|block| size(block, style, character))
+                .collect();
             let edges: Vec<_> = graph.edges.iter().map(|e| (e.from, e.to)).collect();
             let layout = layout(&sizes, &edges);
             engine::Result::Ok(Shown {
@@ -192,7 +222,8 @@ impl GraphPanel {
     fn block_at(&self, address: &str) -> Option<(usize, usize)> {
         let blocks = &self.shown.as_ref()?.graph.blocks;
         blocks.iter().enumerate().find_map(|(index, block)| {
-            let row = block.rows.iter().position(|row| row.address == address)?;
+            let is_there = |row: &ListingRow| row.address == address && !is_heading(row);
+            let row = block.rows.iter().position(is_there)?;
             Some((index, row))
         })
     }
@@ -208,13 +239,18 @@ impl GraphPanel {
     }
 
     /// Moves the view only if the address is outside it.
-    fn bring_into_view(&mut self, address: &str) {
+    fn bring_into_view(&mut self, address: &str, style: Style) {
         let Some((block, row)) = self.block_at(address) else {
             return;
         };
         let Some(shown) = &self.shown else { return };
         let ((x, y), (width, _)) = (shown.layout.blocks[block], shown.sizes[block]);
-        let y = y + PADDING + ROW * (row + 1) as f32;
+        let above = title(&shown.graph.blocks[block], style).is_some();
+        // The start of a function is worth nothing without its name.
+        let y = match (block, row) {
+            (0, row) if is_heading(&shown.graph.blocks[0].rows[0]) && row < 60 => y,
+            _ => y + PADDING + ROW * (row + usize::from(above)) as f32,
+        };
         let (across, down) = self.view();
         let visible = x + width > across.start + 20.
             && x < across.end - 20.
@@ -229,7 +265,7 @@ impl GraphPanel {
     }
 
     /// The part of the graph that is on screen.
-    fn view(&self) -> (Range<f32>, Range<f32>) {
+    pub fn view(&self) -> (Range<f32>, Range<f32>) {
         let width = f32::from(self.bounds.size.width) / self.zoom;
         let height = f32::from(self.bounds.size.height) / self.zoom;
         let (x, y) = self.corner;
@@ -332,6 +368,8 @@ impl GraphPanel {
         let scaled = |length: f32| px(length * zoom);
         let block = &shown.graph.blocks[index];
         let current = cursor.is_some_and(|at| block.rows.iter().any(|row| row.address == at));
+        let title = title(block, Style::of(cx));
+        let above = usize::from(title.is_some());
         let theme = cx.theme();
         let frame = div()
             .absolute()
@@ -342,25 +380,26 @@ impl GraphPanel {
             .bg(theme.popover)
             .border_1()
             .border_color(if current { theme.primary } else { theme.border })
-            .rounded(scaled(4.));
+            .when(Style::of(cx) == Style::Standard, |frame| {
+                frame.rounded(scaled(4.))
+            });
         if zoom < READABLE {
             return Some(frame.into_any_element());
         }
         // A block can be thousands of rows long, so only what can be seen is drawn.
-        let from_top = |edge: f32| ((edge - y - PADDING) / ROW - 1.).max(0.) as usize;
+        let from_top = |edge: f32| ((edge - y - PADDING) / ROW - above as f32).max(0.) as usize;
         let rows = from_top(down.start)..(from_top(down.end) + 2).min(block.rows.len());
-        let title = block.label.as_ref().unwrap_or(&block.address);
         let rows = rows.map(|number| {
             let row = &block.rows[number];
-            let here = cursor == Some(row.address.as_str());
-            self.render_row(row, here, cx)
-                .top(scaled(PADDING + ROW * (number + 1) as f32))
+            let here = cursor == Some(row.address.as_str()) && !is_heading(row);
+            self.render_row(number, row, here, cx)
+                .top(scaled(PADDING + ROW * (number + above) as f32))
                 .into_any_element()
         });
         Some(
             frame
                 .overflow_hidden()
-                .child(
+                .children(title.map(|title| {
                     div()
                         .absolute()
                         .top(scaled(PADDING))
@@ -368,8 +407,8 @@ impl GraphPanel {
                         .h(scaled(ROW))
                         .whitespace_nowrap()
                         .text_color(Palette::get().label)
-                        .child(title.clone()),
-                )
+                        .child(title)
+                }))
                 .children(rows.collect::<Vec<_>>())
                 .into_any_element(),
         )
@@ -377,6 +416,7 @@ impl GraphPanel {
 
     fn render_row(
         &self,
+        number: usize,
         row: &ListingRow,
         at_cursor: bool,
         cx: &mut Context<Self>,
@@ -397,7 +437,9 @@ impl GraphPanel {
             }
             let text = div().text_color(colors.operand).child(operand.text.clone());
             operands.push(match &operand.target {
-                None => text.into_any_element(),
+                None => text
+                    .on_any_mouse_down(point_at(&self.session, row, index))
+                    .into_any_element(),
                 Some(target) => text
                     .id(SharedString::from(format!("to-{address}-{index}")))
                     .text_color(colors.link)
@@ -407,29 +449,69 @@ impl GraphPanel {
                     .into_any_element(),
             });
         }
-        h_flex()
-            .id(SharedString::from(format!("at-{address}")))
+        let color = line_color(row, at_cursor, &self.session, cx);
+        let heading = match row.kind {
+            RowKind::Signature => Some(colors.comment),
+            RowKind::Function => Some(colors.function),
+            RowKind::Variable => Some(colors.label),
+            _ => None,
+        };
+        let line = h_flex()
+            .id(SharedString::from(format!("at-{address}-{number}")))
             .absolute()
             .left_0()
             .right_0()
             .h(px(ROW * self.zoom))
             .px(px(PADDING * self.zoom))
             .whitespace_nowrap()
-            .when(at_cursor, |line| line.bg(colors.cursor_line))
+            .when_some(color, |line, color| line.bg(color))
             .on_mouse_down(MouseButton::Left, select(address.clone()))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, _: &MouseDownEvent, window, cx| {
                     this.select(address.clone(), window, cx);
                 }),
-            )
-            .child(
-                div()
-                    .text_color(colors.mnemonic)
-                    .child(format!("{:<MNEMONIC$}", mnemonic(row))),
-            )
-            .children(operands)
-            .children(comment(row).map(|text| div().text_color(colors.comment).child(text)))
+            );
+        if is_heading(row) {
+            return line
+                .when_some(heading, |line, color| line.text_color(color))
+                .child(heading_text(row));
+        }
+        line.child(
+            div()
+                .text_color(colors.mnemonic)
+                .child(format!("{:<MNEMONIC$}", mnemonic(row))),
+        )
+        .children(operands)
+        .children(comment(row).map(|text| div().text_color(colors.comment).child(text)))
+    }
+}
+
+/// What is above the first instruction of a function, in the IDA style.
+fn is_heading(row: &ListingRow) -> bool {
+    matches!(
+        row.kind,
+        RowKind::Signature | RowKind::Function | RowKind::Variable | RowKind::Empty
+    )
+}
+
+fn heading_text(row: &ListingRow) -> String {
+    let text = row.text.as_deref().unwrap_or_default();
+    match row.kind {
+        RowKind::Signature => format!("; {text}"),
+        RowKind::Function => format!("{text} proc near"),
+        RowKind::Variable => format!("{text}= {}", row.detail.as_deref().unwrap_or_default()),
+        _ => String::new(),
+    }
+}
+
+/// The line at the top of a block, if it has one.
+fn title(block: &GraphBlock, style: Style) -> Option<String> {
+    match style {
+        Style::Standard => Some(block.label.as_ref().unwrap_or(&block.address).clone()),
+        // The first block has the name of the function in its rows.
+        Style::Ida if block.rows.first().is_some_and(is_heading) => None,
+        Style::Ida => block.label.as_ref().map(|label| format!("{label}:")),
     }
 }
 
@@ -446,19 +528,24 @@ fn comment(row: &ListingRow) -> Option<String> {
 }
 
 /// How large a block is drawn when a character is this wide.
-fn size(block: &GraphBlock, character: f32) -> (f32, f32) {
+fn size(block: &GraphBlock, style: Style, character: f32) -> (f32, f32) {
     let length = |text: &str| text.chars().count();
-    let title = length(block.label.as_ref().unwrap_or(&block.address));
+    let title = title(block, style);
+    let above = usize::from(title.is_some());
     let longest = block.rows.iter().map(|row| {
+        if is_heading(row) {
+            return length(&heading_text(row));
+        }
         let operands: usize = row.operands.iter().map(|o| length(&o.text) + 2).sum();
         length(&mnemonic(row)).max(MNEMONIC)
             + operands.saturating_sub(2)
             + comment(row).map_or(0, |text| length(&text))
     });
+    let title = title.map_or(0, |title| length(&title));
     let characters = longest.chain([title]).max().unwrap_or_default() + 1;
     (
         (characters as f32 * character + 2. * PADDING).max(NARROWEST),
-        (block.rows.len() + 1) as f32 * ROW + 2. * PADDING,
+        (block.rows.len() + above) as f32 * ROW + 2. * PADDING,
     )
 }
 
@@ -538,7 +625,7 @@ impl Render for GraphPanel {
         if self.bounds.size.width > px(0.)
             && let Some(address) = self.reveal.take()
         {
-            self.bring_into_view(&address);
+            self.bring_into_view(&address, Style::of(cx));
         }
 
         let cursor = self.session.read(cx).cursor().cloned();
@@ -660,16 +747,6 @@ impl Render for GraphPanel {
             .when(self.shown.is_some(), |panel| {
                 panel.child(controls.text_size(px(TEXT_SIZE)))
             })
-            .context_menu(|menu, _, _| {
-                menu.menu("Rename or add label", Box::new(Rename))
-                    .menu("Edit comment", Box::new(EditComment))
-                    .menu("Set type or signature", Box::new(SetType))
-                    .separator()
-                    .menu("Patch instruction", Box::new(PatchCode))
-                    .menu("Patch bytes", Box::new(PatchBytes))
-                    .separator()
-                    .menu("Show references", Box::new(ShowReferences))
-                    .menu("Copy address", Box::new(CopyAddress))
-            })
+            .context_menu(|menu, _, _| code_menu(menu, true))
     }
 }

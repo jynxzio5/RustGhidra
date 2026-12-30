@@ -1,28 +1,47 @@
+mod arrows;
 mod band;
+mod code;
 mod decompiler;
 mod graph;
 mod hex;
 mod listing;
 mod output;
+mod outside;
+mod overview;
 mod project;
+mod registers;
 mod tables;
 
+use listing::line_color;
+
 pub use band::Band;
+pub use code::CodePanel;
 pub use decompiler::{DecompilerPanel, Target, thousands};
 pub use graph::GraphPanel;
 pub use hex::HexPanel;
 pub use listing::ListingPanel;
 pub use output::OutputPanel;
+pub use overview::OverviewPanel;
 pub use project::ProjectPanel;
+pub use registers::{RegistersPanel, StackPanel};
 pub use tables::{TableKind, TablePanel};
 
 use gpui::{
     App, Bounds, Context, Div, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
     MouseMoveEvent, ParentElement, Pixels, SharedString, Styled, canvas, div, px, relative,
 };
-use gpui_component::{ActiveTheme, StyledExt};
+use gpui_component::{ActiveTheme, Icon, Sizable, StyledExt, h_flex, menu::PopupMenu};
 
-use crate::scroller::Scroller;
+use crate::{
+    actions::{
+        CopyAddress, EditComment, MakeArray, MakeCode, MakeData, MakeFunction, MakeString,
+        PatchBytes, PatchCode, Rename, RunToCursor, SaveData, SetType, ShowReferences,
+        ToggleBreakpoint, ToggleGraph, Undefine, WriteNumber,
+    },
+    scroller::Scroller,
+    settings::Style,
+    views::View,
+};
 
 pub const ROW_HEIGHT: Pixels = px(20.);
 const SHORTEST_THUMB: f32 = 0.04;
@@ -33,11 +52,22 @@ pub const CHARACTER_WIDTH: Pixels = px(8.);
 /// The parts of a dock panel that are the same for all of ours.
 macro_rules! dock_panel {
     ($panel:ty, $name:expr, |$this:ident, $cx:ident| $title:expr) => {
+        dock_panel!($panel, $name, |$this, $cx| $title, |this, _cx| this
+            .focus
+            .clone());
+    };
+    (
+        $panel:ty,
+        $name:expr,
+        |$this:ident, $cx:ident| $title:expr,
+        |$that:ident, $app:ident| $focus:expr
+    ) => {
         impl gpui::EventEmitter<gpui_component::dock::PanelEvent> for $panel {}
 
         impl gpui::Focusable for $panel {
-            fn focus_handle(&self, _: &gpui::App) -> gpui::FocusHandle {
-                self.focus.clone()
+            fn focus_handle(&self, $app: &gpui::App) -> gpui::FocusHandle {
+                let $that = self;
+                $focus
             }
         }
 
@@ -46,8 +76,9 @@ macro_rules! dock_panel {
                 $name
             }
 
-            fn closable(&self, _: &gpui::App) -> bool {
-                false
+            /// Only the IDA style opens views when they are needed.
+            fn closable(&self, cx: &gpui::App) -> bool {
+                crate::settings::Style::of(cx) == crate::settings::Style::Ida
             }
         }
 
@@ -58,7 +89,7 @@ macro_rules! dock_panel {
                 $cx: &mut gpui::Context<Self>,
             ) -> impl gpui::IntoElement {
                 let $this = self;
-                $title
+                crate::panels::tab($title, $cx)
             }
 
             fn inner_padding(&self, _: &gpui::App) -> bool {
@@ -68,6 +99,16 @@ macro_rules! dock_panel {
     };
 }
 pub(crate) use dock_panel;
+
+/// What the tab of a view says. The IDA style has a small picture in front of it.
+fn tab((view, title): (View, impl Into<SharedString>), cx: &App) -> Div {
+    let icon = Icon::default().path(format!("icons/{}.svg", view.icon()));
+    let icon = icon.xsmall().text_color(cx.theme().muted_foreground);
+    h_flex()
+        .gap_1p5()
+        .children((Style::of(cx) == Style::Ida).then_some(icon))
+        .child(title.into())
+}
 
 /// Centered gray text for a panel with nothing to show.
 pub fn empty(text: impl Into<SharedString>, cx: &App) -> Div {
@@ -79,6 +120,52 @@ pub fn empty(text: impl Into<SharedString>, cx: &App) -> Div {
         .justify_center()
         .text_sm()
         .text_color(cx.theme().muted_foreground)
+        .child(text.into())
+}
+
+/// What a right click on assembly offers.
+fn code_menu(menu: PopupMenu, is_graph: bool) -> PopupMenu {
+    menu.menu("Rename or add label", Box::new(Rename))
+        .menu("Edit comment", Box::new(EditComment))
+        .menu("Set type or signature", Box::new(SetType))
+        .menu("Show references", Box::new(ShowReferences))
+        .separator()
+        .menu(
+            if is_graph { "Text view" } else { "Graph view" },
+            Box::new(ToggleGraph),
+        )
+        .separator()
+        .menu("Code", Box::new(MakeCode))
+        .menu("Data", Box::new(MakeData(None)))
+        .menu("Offset", Box::new(MakeData(Some("offset"))))
+        .menu("String", Box::new(MakeString))
+        .menu("Array…", Box::new(MakeArray))
+        .menu("Undefine", Box::new(Undefine))
+        .menu("Create function", Box::new(MakeFunction))
+        .menu("Decimal or hexadecimal", Box::new(WriteNumber("toggle")))
+        .separator()
+        .menu("Breakpoint", Box::new(ToggleBreakpoint))
+        .menu("Run to cursor", Box::new(RunToCursor))
+        .separator()
+        .menu("Patch instruction…", Box::new(PatchCode))
+        .menu("Patch bytes…", Box::new(PatchBytes))
+        .menu("Save data to a file…", Box::new(SaveData))
+        .separator()
+        .menu("Copy address", Box::new(CopyAddress))
+}
+
+/// The line at the bottom of a view that says where it is.
+fn footer(text: impl Into<SharedString>, cx: &App) -> Div {
+    div()
+        .flex_none()
+        .px_2()
+        .h(px(20.))
+        .truncate()
+        .bg(cx.theme().muted)
+        .border_t_1()
+        .border_color(cx.theme().border)
+        .font_family(listing::mono(cx))
+        .text_size(px(12.))
         .child(text.into())
 }
 

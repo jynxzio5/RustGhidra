@@ -44,6 +44,9 @@ final class FunctionGraph {
 		JsonArray edges = new JsonArray();
 		for (CodeBlock block : blocks) {
 			JsonArray rows = new JsonArray();
+			if (style.isDetailed() && block.contains(entry)) {
+				addHeading(rows, function, style);
+			}
 			for (Instruction instruction : program.getListing().getInstructions(block, true)) {
 				JsonObject row = new JsonObject();
 				row.addProperty("address", instruction.getAddress().toString());
@@ -94,5 +97,28 @@ final class FunctionGraph {
 		graph.add("blocks", nodes);
 		graph.add("edges", edges);
 		return graph;
+	}
+
+	/** The signature and the variables on the stack come before the first block. */
+	private static void addHeading(JsonArray rows, Function function, Style style) {
+		add(rows, function, "signature").addProperty("text", style.signature(function));
+		add(rows, function, "function").addProperty("text", style.name(function));
+		add(rows, function, "empty");
+		List<Variable> variables = ListingIndex.variables(function);
+		for (Variable variable : variables) {
+			Session.renderVariable(variable, add(rows, function, "variable"));
+		}
+		if (!variables.isEmpty()) {
+			add(rows, function, "empty");
+		}
+	}
+
+	private static JsonObject add(JsonArray rows, Function function, String kind) {
+		JsonObject row = new JsonObject();
+		row.addProperty("address", function.getEntryPoint().toString());
+		row.addProperty("kind", kind);
+		row.addProperty("length", 1);
+		rows.add(row);
+		return row;
 	}
 }

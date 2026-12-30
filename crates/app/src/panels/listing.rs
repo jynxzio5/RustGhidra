@@ -1,23 +1,24 @@
 use std::collections::{HashMap, HashSet};
 
-use engine::{ListingInfo, ListingPage, ListingRow, Location, Operand, RowKind};
+use engine::{ListingInfo, ListingPage, ListingRow, Location, RowKind};
 use gpui::{
-    AnyElement, App, Context, Entity, FocusHandle, InteractiveElement, IntoElement, MouseButton,
-    MouseDownEvent, ParentElement, Pixels, Render, SharedString, Styled, TaskExt, Window, div,
-    prelude::FluentBuilder, px,
+    AnyElement, App, Context, Entity, FocusHandle, Hsla, InteractiveElement, IntoElement,
+    MouseButton, MouseDownEvent, ParentElement, Pixels, Render, SharedString, Styled, TaskExt,
+    Window, div, prelude::FluentBuilder, px,
 };
 use gpui_component::{ActiveTheme, StyledExt, h_flex, menu::ContextMenuExt};
 use serde_json::json;
 
-use super::{CHARACTER_WIDTH, ROW_HEIGHT, RowScroll, RowView, dock_panel, empty, row_view};
+use super::{
+    CHARACTER_WIDTH, ROW_HEIGHT, RowScroll, RowView, arrows, code_menu, dock_panel, empty,
+    outside::outside, row_view,
+};
 use crate::{
-    actions::{
-        CopyAddress, CursorDown, CursorUp, EditComment, PageDown, PageUp, PatchBytes, PatchCode,
-        Rename, SaveData, SetType, ShowReferences,
-    },
+    actions::{CursorDown, CursorUp, PageDown, PageUp},
+    address::Address,
     palette::Palette,
     session::{Session, SessionEvent},
-    settings::Style,
+    settings::{Settings, Style},
     views::View,
 };
 
@@ -27,6 +28,9 @@ const COLUMNS_WIDTH: Pixels = px(470.);
 const MNEMONIC_WIDTH: Pixels = px(84.);
 /// How much further to the right instructions are than names, in the IDA style.
 const INDENT: Pixels = px(130.);
+/// Room for the first bytes of an instruction, if the IDA style shows them.
+const OPCODES_WIDTH: f32 = 200.;
+const MARK_WIDTH: Pixels = px(14.);
 /// Pages kept in memory. Enough to scroll around without asking again.
 const MOST_PAGES: usize = 64;
 
@@ -42,8 +46,10 @@ pub struct ListingPanel {
     error: Option<SharedString>,
 }
 
-dock_panel!(ListingPanel, "listing", |_this, cx| View::Listing
-    .title(Style::of(cx)));
+dock_panel!(ListingPanel, "listing", |_this, cx| (
+    View::Listing,
+    View::Listing.title(Style::of(cx))
+));
 
 impl RowView for ListingPanel {
     fn scroll(&mut self) -> &mut RowScroll {
@@ -65,6 +71,9 @@ impl ListingPanel {
             _ => {}
         })
         .detach();
+        let debugging = session.read(cx).debugging.clone();
+        cx.observe(&debugging, |_, _, cx| cx.notify()).detach();
+        cx.observe_global::<Settings>(|_, cx| cx.notify()).detach();
         Self {
             session,
             focus: cx.focus_handle(),
@@ -237,6 +246,7 @@ impl ListingPanel {
         let remark = |text: String| div().ml_6().text_color(colors.comment).child(text);
         let uses = row.uses.as_ref().filter(|uses| !uses.is_empty());
         let uses = uses.map(|uses| div().ml_6().text_color(muted).child(format!("; {uses}")));
+        let colored = |color, text: String| div().text_color(color).child(text).into_any_element();
 
         let mut parts = vec![
             div()
@@ -246,26 +256,52 @@ impl ListingPanel {
                 .child(row.place.clone().unwrap_or_default())
                 .into_any_element(),
         ];
+        if cx.global::<Settings>().opcode_bytes {
+            let bytes = spaced(row.bytes.as_deref().unwrap_or_default()).to_uppercase();
+            parts.push(
+                column(OPCODES_WIDTH)
+                    .text_color(colors.bytes)
+                    .child(bytes)
+                    .into_any_element(),
+            );
+        }
         match row.kind {
             RowKind::Block => {
-                let line = div().text_color(colors.label).child(format!("; {text}"));
-                parts.push(line.into_any_element());
+                parts.push(colored(colors.label, format!("; {text}")));
                 parts.push(remark(detail).into_any_element());
             }
-            RowKind::Function => {
-                let name = div().text_color(colors.function).child(text);
-                parts.push(name.into_any_element());
+            RowKind::Head => {
+                let line = format!(
+                    "; {} S U B R O U T I N E {}",
+                    "=".repeat(15),
+                    "=".repeat(39)
+                );
+                parts.push(colored(colors.comment, line));
+            }
+            RowKind::Break => parts.push(colored(muted, format!("; {}", "-".repeat(75)))),
+            RowKind::Empty => {}
+            RowKind::Signature => parts.push(colored(colors.comment, format!("; {text}"))),
+            RowKind::Variable => {
+                parts.push(colored(colors.label, format!("{text:<15} ")));
+                parts.push(colored(colors.operand, format!("= {detail}")));
+            }
+            RowKind::Function | RowKind::End => {
+                let ends = row.kind == RowKind::End;
+                if ends && !is_x86 {
+                    parts.push(colored(colors.comment, format!("; End of function {text}")));
+                } else {
+                    parts.push(colored(colors.function, text));
+                }
                 if is_x86 {
-                    let word = div().ml_2().text_color(colors.mnemonic).child("proc near");
+                    let word = if ends { "endp" } else { "proc near" };
+                    let word = div().ml_2().text_color(colors.mnemonic).child(word);
                     parts.push(word.into_any_element());
                 }
-                parts.push(remark(format!("; {detail}")).into_any_element());
                 parts.extend(uses.map(IntoElement::into_any_element));
             }
             RowKind::Label => {
                 let text = if row.code { format!("{text}:") } else { text };
-                let name = div().text_color(colors.label).child(text);
-                parts.push(name.into_any_element());
+                parts.push(colored(colors.label, text));
                 parts.extend(uses.map(IntoElement::into_any_element));
             }
             RowKind::PreComment => {
@@ -286,7 +322,7 @@ impl ListingPanel {
                     .text_color(color)
                     .child(format!("{} ", row.mnemonic.clone().unwrap_or_default()));
                 parts.push(mnemonic.into_any_element());
-                parts.extend(self.render_operands(index, &row.operands, cx));
+                parts.extend(self.render_operands(index, row, cx));
                 parts.extend(row.comment.as_ref().map(|comment| {
                     remark(format!("; {}", comment.replace('\n', "  "))).into_any_element()
                 }));
@@ -295,17 +331,94 @@ impl ListingPanel {
         parts
     }
 
-    fn render_row(&self, index: usize, place: Pixels, cx: &mut Context<Self>) -> AnyElement {
+    /// The dot next to an instruction, where a click sets a breakpoint.
+    fn render_mark(&self, index: usize, cx: &mut Context<Self>) -> AnyElement {
         let colors = Palette::get();
+        let space = div().w(MARK_WIDTH).h_full().flex_none();
+        let Some(row) = self.row(index).filter(|row| is_instruction(row)) else {
+            return space.into_any_element();
+        };
+        let address = SharedString::from(row.address.clone());
+        let debugging = self.session.read(cx).debugging.read(cx);
+        let mark = if debugging.instruction().as_deref() == Some(row.address.as_str()) {
+            div().text_color(colors.changed).child("➔")
+        } else {
+            let on = debugging.has_breakpoint(&row.address);
+            let size = if on { px(9.) } else { px(4.) };
+            div()
+                .size(size)
+                .rounded_full()
+                .bg(if on { colors.breakpoint } else { colors.bytes })
+        };
+        space
+            .id(("mark", index))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .child(mark)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    let debugging = this.session.read(cx).debugging.clone();
+                    let address = address.clone();
+                    debugging.update(cx, |d, cx| d.toggle_breakpoint(address, cx));
+                }),
+            )
+            .into_any_element()
+    }
+
+    /// Where the jumps on screen go, for every row that is on screen.
+    fn arrows(&self) -> Vec<Vec<arrows::Piece>> {
+        let nowhere = arrows::Row {
+            address: u64::MAX,
+            jumps_to: None,
+            always: false,
+        };
+        let offset = |address: &str| Address::parse(address).map(|address| address.offset);
+        let rows = self.scroll.rows.rows().map(|index| {
+            let Some(row) = self.row(index) else {
+                return nowhere;
+            };
+            let named = matches!(row.kind, RowKind::Function | RowKind::Label | RowKind::Unit);
+            let (true, Some(address)) = (named, offset(&row.address)) else {
+                return nowhere;
+            };
+            let jump = row
+                .code
+                .then(|| arrows::jump(row.mnemonic.as_deref()?))
+                .flatten();
+            let target = row.operands.last().and_then(|o| offset(o.target.as_ref()?));
+            arrows::Row {
+                address,
+                jumps_to: jump.and(target),
+                always: jump.unwrap_or_default(),
+            }
+        });
+        arrows::pieces(&rows.collect::<Vec<_>>())
+    }
+
+    fn render_row(
+        &self,
+        index: usize,
+        place: Pixels,
+        arrows: Option<Vec<arrows::Piece>>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let colors = Palette::get();
+        let at_cursor = self.cursor_row == Some(index);
+        let color = match self.row(index) {
+            Some(row) => line_color(row, at_cursor, &self.session, cx),
+            None => at_cursor.then_some(colors.cursor_line),
+        };
         let line = h_flex()
             .id(("row", index))
             .h(ROW_HEIGHT)
             .w_full()
-            .px_2()
+            .pr_2()
             .whitespace_nowrap()
-            .when(self.cursor_row == Some(index), |line| {
-                line.bg(colors.cursor_line)
-            })
+            .when_some(color, |line, color| line.bg(color))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _: &MouseDownEvent, window, cx| {
@@ -321,18 +434,15 @@ impl ListingPanel {
                     this.select(index, cx);
                 }),
             );
+        let line = line
+            .children(arrows.map(|pieces| arrows::draw(pieces, colors.arrow, colors.arrow_taken)))
+            .child(self.render_mark(index, cx));
         let Some(row) = self.row(index) else {
             return line.into_any_element();
         };
-        if row.place.is_some() || Style::of(cx) == Style::Ida {
+        if Style::of(cx) == Style::Ida {
             let parts = self.render_ida_row(index, row, place, cx);
-            let begins = matches!(row.kind, RowKind::Block | RowKind::Function);
-            return line
-                .when(begins, |line| {
-                    line.border_t_1().border_color(cx.theme().border)
-                })
-                .children(parts)
-                .into_any_element();
+            return line.children(parts).into_any_element();
         }
         let text = SharedString::from(row.text.clone().unwrap_or_default());
         let detail = SharedString::from(row.detail.clone().unwrap_or_default());
@@ -366,6 +476,13 @@ impl ListingPanel {
                 .pl(px(150.))
                 .text_color(colors.comment)
                 .child(format!("; {}", text.replace('\n', "  "))),
+            // The standard style has none of these, except while it changes.
+            RowKind::Head
+            | RowKind::Signature
+            | RowKind::Variable
+            | RowKind::End
+            | RowKind::Break
+            | RowKind::Empty => line,
             RowKind::Unit | RowKind::Undefined => {
                 let mnemonic = match row.kind {
                     RowKind::Undefined if row.bytes.is_none() => {
@@ -399,7 +516,7 @@ impl ListingPanel {
                         })
                         .child(mnemonic),
                 )
-                .children(self.render_operands(index, &row.operands, cx))
+                .children(self.render_operands(index, row, cx))
                 .children(row.comment.as_ref().map(|comment| {
                     div()
                         .ml_6()
@@ -413,13 +530,13 @@ impl ListingPanel {
 
     fn render_operands(
         &self,
-        row: usize,
-        operands: &[Operand],
+        number: usize,
+        row: &ListingRow,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let colors = Palette::get();
-        let mut elements = Vec::with_capacity(operands.len() * 2);
-        for (index, operand) in operands.iter().enumerate() {
+        let mut elements = Vec::with_capacity(row.operands.len() * 2);
+        for (index, operand) in row.operands.iter().enumerate() {
             if index > 0 {
                 elements.push(
                     div()
@@ -430,9 +547,11 @@ impl ListingPanel {
             }
             let text = div().text_color(colors.operand).child(operand.text.clone());
             elements.push(match operand.target.clone() {
-                None => text.into_any_element(),
+                None => text
+                    .on_any_mouse_down(point_at(&self.session, row, index))
+                    .into_any_element(),
                 Some(target) => text
-                    .id(SharedString::from(format!("operand-{row}-{index}")))
+                    .id(SharedString::from(format!("operand-{number}-{index}")))
                     .text_color(colors.link)
                     .cursor_pointer()
                     .hover(|style| style.underline())
@@ -451,6 +570,40 @@ impl ListingPanel {
         }
         elements
     }
+}
+
+/// Remembers the operand that is clicked. The click goes on to the row, which moves the cursor.
+pub fn point_at(
+    session: &Entity<Session>,
+    row: &ListingRow,
+    operand: usize,
+) -> impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static {
+    let (session, address) = (session.clone(), row.address.clone());
+    move |_, _, cx| session.update(cx, |session, _| session.point_at(address.clone(), operand))
+}
+
+fn is_instruction(row: &ListingRow) -> bool {
+    row.kind == RowKind::Unit && row.code
+}
+
+/// The background of a row: where the program is, where it will stop, or the cursor.
+pub fn line_color(
+    row: &ListingRow,
+    at_cursor: bool,
+    session: &Entity<Session>,
+    cx: &App,
+) -> Option<Hsla> {
+    let colors = Palette::get();
+    let debugging = session.read(cx).debugging.read(cx);
+    if is_instruction(row) {
+        if debugging.instruction().as_deref() == Some(row.address.as_str()) {
+            return Some(colors.instruction_line);
+        }
+        if debugging.has_breakpoint(&row.address) {
+            return Some(colors.breakpoint_line);
+        }
+    }
+    at_cursor.then_some(colors.cursor_line)
 }
 
 /// How many characters a row has after the address, bytes and mnemonic columns.
@@ -497,11 +650,15 @@ impl Render for ListingPanel {
                 .max()
                 .unwrap_or_default();
             let place = CHARACTER_WIDTH * (place + 1) as f32;
+            let mut arrows = (Style::of(cx) == Style::Ida).then(|| self.arrows().into_iter());
             let rows = self
                 .scroll
                 .rows
                 .rows()
-                .map(|row| self.render_row(row, place, cx))
+                .map(|row| {
+                    let arrows = arrows.as_mut().and_then(Iterator::next);
+                    self.render_row(row, place, arrows, cx)
+                })
                 .collect();
             let longest = self
                 .scroll
@@ -515,30 +672,25 @@ impl Render for ListingPanel {
             row_view(self, rows, width, cx)
         };
         let page = self.scroll.rows.page() as isize;
+        // The IDA style shows this above both the text and the graph.
+        let outside = (Style::of(cx) == Style::Standard)
+            .then(|| outside(self.session.read(cx), cx))
+            .flatten();
         div()
             .id("listing")
             .key_context("Listing")
             .track_focus(&self.focus)
             .size_full()
+            .v_flex()
             .font_family(mono(cx))
             .text_size(px(13.))
             .on_action(cx.listener(|this, _: &CursorUp, _, cx| this.move_cursor(-1, cx)))
             .on_action(cx.listener(|this, _: &CursorDown, _, cx| this.move_cursor(1, cx)))
             .on_action(cx.listener(move |this, _: &PageUp, _, cx| this.move_cursor(-page, cx)))
             .on_action(cx.listener(move |this, _: &PageDown, _, cx| this.move_cursor(page, cx)))
-            .child(content)
-            .context_menu(|menu, _, _| {
-                menu.menu("Rename or add label", Box::new(Rename))
-                    .menu("Edit comment", Box::new(EditComment))
-                    .menu("Set type or signature", Box::new(SetType))
-                    .separator()
-                    .menu("Patch instruction", Box::new(PatchCode))
-                    .menu("Patch bytes", Box::new(PatchBytes))
-                    .menu("Save data to a file…", Box::new(SaveData))
-                    .separator()
-                    .menu("Show references", Box::new(ShowReferences))
-                    .menu("Copy address", Box::new(CopyAddress))
-            })
+            .children(outside)
+            .child(div().flex_1().min_h_0().child(content))
+            .context_menu(|menu, _, _| code_menu(menu, false))
     }
 }
 

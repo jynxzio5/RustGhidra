@@ -3,16 +3,18 @@
 use std::{path::PathBuf, rc::Rc};
 
 use engine::{
-    AnalysisResult, DataItem, EditState, Engine, EngineInfo, Error, Event, Imported, Install,
-    Location, Patched, PatchedFile, ProgramInfo, Progress, ProjectInfo, SavedBytes, Script,
-    ScriptResult,
+    AnalysisResult, DataItem, Done, EditState, Engine, EngineInfo, Error, Event, Found, Imported,
+    Install, Location, Patched, PatchedFile, ProgramInfo, Progress, ProjectInfo, Rows, SavedBytes,
+    Script, ScriptResult,
 };
 use futures::StreamExt;
 use gpui::{App, AppContext, Context, Entity, EventEmitter, SharedString, TaskExt};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
-use crate::{address::Look, panels::thousands, settings::Style};
+use crate::{
+    actions::Search, address::Look, debugging::Debugging, panels::thousands, settings::Style,
+};
 
 pub enum Phase {
     Starting,
@@ -49,12 +51,16 @@ pub enum SessionEvent {
     /// again.
     Renamed(NewName),
     Navigated,
+    /// The place of the cursor should be seen.
+    ShowCode,
     /// The cursor went from a function to a place that has no decompiled code.
     LeftFunctions,
     /// `Session::output` changed.
     ScriptOutput,
     /// A script was saved.
     ScriptsChanged,
+    /// A search for everything has ended. What it found is in `Session::found`.
+    Found,
     Notice(Level, SharedString),
 }
 
@@ -71,6 +77,46 @@ pub struct StartWith {
     pub program: Option<String>,
 }
 
+/// What someone looks for, and how.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Wanted {
+    pub what: Search,
+    pub text: String,
+    pub exact_case: bool,
+    pub regex: bool,
+}
+
+impl Wanted {
+    pub fn next(what: Search) -> Self {
+        Self {
+            what,
+            text: String::new(),
+            exact_case: false,
+            regex: false,
+        }
+    }
+
+    fn params(&self) -> Value {
+        let what = match self.what {
+            Search::Text => "text",
+            Search::Bytes => "bytes",
+            Search::Number => "number",
+            Search::Code => "code",
+            Search::Data => "data",
+            Search::Unexplored => "unexplored",
+        };
+        json!({ "what": what, "find": self.text, "case": self.exact_case, "regex": self.regex })
+    }
+}
+
+/// Everything that a search has found.
+#[derive(Default)]
+pub struct AllFound {
+    pub text: SharedString,
+    pub rows: Vec<Found>,
+    pub truncated: bool,
+}
+
 pub struct Session {
     start_with: StartWith,
     engine: Option<Engine>,
@@ -78,10 +124,16 @@ pub struct Session {
     pub project: Option<ProjectInfo>,
     pub program: Option<Rc<ProgramInfo>>,
     pub edit: EditState,
-    /// What the last script printed.
+    /// What scripts and the debugger have printed, and in the IDA style also what was done.
     pub output: String,
     pub job: Option<Job>,
+    pub debugging: Entity<Debugging>,
+    pub found: AllFound,
+    /// The last search of each kind, the latest one last.
+    searches: Vec<Wanted>,
     history: History,
+    /// The part of an instruction that was clicked last, and the address of the instruction.
+    operand: Option<(SharedString, usize)>,
 }
 
 impl EventEmitter<SessionEvent> for Session {}
@@ -91,6 +143,8 @@ type Context_<'a> = Context<'a, Session>;
 impl Session {
     pub fn new(start_with: StartWith, cx: &mut App) -> Entity<Self> {
         cx.new(|cx| {
+            let session = cx.weak_entity();
+            let debugging = cx.new(|_| Debugging::new(session));
             let mut this = Self {
                 start_with,
                 engine: None,
@@ -100,7 +154,11 @@ impl Session {
                 edit: EditState::default(),
                 output: String::new(),
                 job: None,
+                debugging,
+                found: AllFound::default(),
+                searches: Vec::new(),
                 history: History::default(),
+                operand: None,
             };
             this.start(cx);
             this
@@ -220,6 +278,21 @@ impl Session {
         if let Some(engine) = self.engine.take() {
             engine.shut_down();
         }
+    }
+
+    /// Adds a line to the output.
+    pub fn print(&mut self, text: &str, cx: &mut Context_) {
+        const LONGEST: usize = 1 << 20;
+        self.output.push_str(text.trim_end());
+        self.output.push('\n');
+        if self.output.len() > LONGEST {
+            let half = self.output.len() / 2;
+            let start = self.output[half..]
+                .find('\n')
+                .map_or(half, |at| half + at + 1);
+            self.output.drain(..start);
+        }
+        cx.emit(SessionEvent::ScriptOutput);
     }
 
     pub fn notice(&self, level: Level, text: impl Into<SharedString>, cx: &mut Context_) {
@@ -390,6 +463,8 @@ impl Session {
             .or_else(|| info.blocks.first().map(|block| block.start.clone()));
         self.program = Some(Rc::new(info));
         self.history = History::default();
+        self.found = AllFound::default();
+        self.tell_debugger(cx);
         cx.emit(SessionEvent::ProgramOpened);
         if let Some(start) = start {
             self.navigate(start, cx);
@@ -400,8 +475,16 @@ impl Session {
         if self.program.take().is_some() {
             self.edit = EditState::default();
             self.history = History::default();
+            self.found = AllFound::default();
+            self.tell_debugger(cx);
             cx.emit(SessionEvent::ProgramClosed);
         }
+    }
+
+    fn tell_debugger(&self, cx: &mut Context_) {
+        let program = self.program.clone();
+        self.debugging
+            .update(cx, |debugging, cx| debugging.use_program(program, cx));
     }
 
     pub fn analyze(&mut self, options: Value, cx: &mut Context_) {
@@ -456,6 +539,100 @@ impl Session {
             anyhow::Ok(())
         })
         .detach_and_log_err(cx);
+    }
+
+    /// Changes what is at the cursor. If that can take the engine a while, it is a job.
+    pub fn change(
+        &mut self,
+        job: Option<&'static str>,
+        method: &'static str,
+        mut params: Value,
+        cx: &mut Context_,
+    ) {
+        let Some(address) = self.cursor().cloned() else {
+            return;
+        };
+        if let Some((_, operand)) = self.operand.as_ref().filter(|(at, _)| *at == address) {
+            params["operand"] = json!(operand);
+        }
+        params["address"] = json!(address);
+        if let Some(title) = job {
+            self.run_job(title, method, params, cx, |this, done: Done, cx| {
+                this.print(&done.text, cx);
+            });
+            return;
+        }
+        let answer = self.request::<Done>(method, params);
+        cx.spawn(async move |this, cx| {
+            let answer = answer.await;
+            this.update(cx, |this, cx| match answer {
+                Ok(done) => this.print(&done.text, cx),
+                Err(error) => this.notice(Level::Error, error.to_string(), cx),
+            })
+        })
+        .detach_and_log_err(cx);
+    }
+
+    /// The last thing that someone looked for, of one kind or of any.
+    pub fn last_search(&self, what: Option<Search>) -> Option<&Wanted> {
+        self.searches
+            .iter()
+            .rev()
+            .find(|wanted| what.is_none_or(|what| what == wanted.what))
+    }
+
+    /// Goes to the next place that has what is wanted, after the cursor.
+    pub fn find_next(&mut self, wanted: Wanted, cx: &mut Context_) {
+        let mut params = wanted.params();
+        params["from"] = json!(self.cursor());
+        self.remember_search(&wanted);
+        self.run_job(
+            "Searching",
+            "search.run",
+            params,
+            cx,
+            move |this, found: Rows<Found>, cx| match found.rows.into_iter().next() {
+                Some(found) => {
+                    this.navigate(found.address, cx);
+                    cx.emit(SessionEvent::ShowCode);
+                }
+                None => {
+                    let text = match wanted.text.as_str() {
+                        "" => "There is no more of that behind the cursor".to_string(),
+                        text => format!("Not found behind the cursor: {text}"),
+                    };
+                    this.notice(Level::Info, text, cx);
+                }
+            },
+        );
+    }
+
+    /// Finds every place that has what is wanted.
+    pub fn find_all(&mut self, wanted: Wanted, cx: &mut Context_) {
+        let mut params = wanted.params();
+        params["all"] = json!(true);
+        self.remember_search(&wanted);
+        self.run_job(
+            "Searching",
+            "search.run",
+            params,
+            cx,
+            move |this, found: Rows<Found>, cx| {
+                this.found = AllFound {
+                    text: wanted.text.into(),
+                    rows: found.rows,
+                    truncated: found.truncated,
+                };
+                cx.emit(SessionEvent::Found);
+            },
+        );
+    }
+
+    fn remember_search(&mut self, wanted: &Wanted) {
+        if !wanted.text.is_empty() {
+            self.searches.retain(|other| other.what != wanted.what);
+            self.searches.push(wanted.clone());
+        }
     }
 
     /// Puts back the original bytes of the patch that starts at an address.
@@ -521,9 +698,9 @@ impl Session {
 
     /// Runs a script on the open program, with the cursor where it is now.
     pub fn run_script(&mut self, script: Script, arguments: Vec<String>, cx: &mut Context_) {
+        let before = self.output.clone();
         if self.is_idle() {
-            self.output = format!("{}\n", script.name);
-            cx.emit(SessionEvent::ScriptOutput);
+            self.print(&script.name, cx);
         }
         let params = json!({
             "script": script.path,
@@ -535,18 +712,17 @@ impl Session {
             "script.run",
             params,
             cx,
-            |this, ended: ScriptResult, cx| {
+            move |this, ended: ScriptResult, cx| {
                 let (level, end) = match ended.problem {
                     Some(problem) => (Level::Error, problem),
                     None => (Level::Info, format!("{} has finished", ended.name)),
                 };
                 // The answer can overtake the last thing the script printed.
-                this.output = format!("{}\n{}", ended.name, ended.output);
+                this.output = format!("{before}{}\n{}", ended.name, ended.output);
                 if ended.truncated {
                     this.output.push_str("\n… The rest was left out.\n");
                 }
-                this.output.push_str(&end);
-                cx.emit(SessionEvent::ScriptOutput);
+                this.print(&end, cx);
                 this.notice(level, end, cx);
             },
         );
@@ -555,6 +731,11 @@ impl Session {
     /// The address the cursor is on.
     pub fn cursor(&self) -> Option<&SharedString> {
         self.history.current()
+    }
+
+    /// Remembers which part of an instruction was clicked, for keys that change a number.
+    pub fn point_at(&mut self, address: String, operand: usize) {
+        self.operand = Some((address.into(), operand));
     }
 
     pub fn navigate(&mut self, address: impl Into<SharedString>, cx: &mut Context_) {

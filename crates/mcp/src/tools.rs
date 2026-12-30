@@ -199,6 +199,12 @@ pub struct DefineTypes {
 }
 
 #[derive(Deserialize, Serialize, JsonSchema)]
+pub struct Item {
+    /// Name or address of an instruction, a function or data.
+    address: String,
+}
+
+#[derive(Deserialize, Serialize, JsonSchema)]
 pub struct NewFunction {
     /// Where the function starts.
     address: String,
@@ -290,6 +296,11 @@ pub struct CodePatch {
 
 #[derive(Deserialize, Serialize, JsonSchema)]
 pub struct Edit {
+    /// Turn an instruction or data back into bytes without a meaning. At the start of a function,
+    /// the function goes too. Done first, so the same call can make something else of the bytes.
+    undefine: Option<Vec<Item>>,
+    /// Disassemble from here, where analysis found no code.
+    make_code: Option<Vec<Item>>,
     /// Make functions where analysis found none.
     create_functions: Option<Vec<NewFunction>>,
     /// Rename, retype or split local variables and parameters.
@@ -578,7 +589,7 @@ impl Tools {
 
     #[tool(
         description = "Improve the program: rename, retype, comment, name constants, set signatures, create \
-                       functions, patch code. Give all changes in one call. Every name in the call means what \
+                       functions, turn bytes into code, patch code. Give all changes in one call. Every name in the call means what \
                        it meant before the call. Changes are saved, a change that fails does not \
                        stop the others, and undo takes back the whole call. The program file \
                        itself is never modified.",

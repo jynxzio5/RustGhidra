@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+debugger.workspace = true
 engine.workspace = true
 futures.workspace = true
 gpui.workspace = true
