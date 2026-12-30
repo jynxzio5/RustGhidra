@@ -802,3 +802,133 @@ fn code_can_be_cleaned_up_and_saved() {
         engine.shut_down();
     });
 }
+
+/// The names and types of IDA are only another way to show and to find the same things.
+#[test]
+#[ignore = "needs a built engine"]
+fn ida_style_names_lead_to_the_same_places() {
+    let folder = TempFolder::new("ida");
+    let sample = env::var("RUSTGHIDRA_SAMPLE").expect("RUSTGHIDRA_SAMPLE");
+    let (engine, _events) = Engine::start(&Install::find().unwrap(), None).unwrap();
+
+    block_on(async {
+        let style = async |style: &str| {
+            let style = json!({ "style": style });
+            let _: Value = engine.request("style.set", style).await.unwrap();
+        };
+        let functions =
+            async || -> Rows<Function> { engine.request("functions", json!({})).await.unwrap() };
+        // The window sets it before there is a program.
+        style("ida").await;
+        let project = json!({ "directory": folder.0, "name": "ida" });
+        let _: ProjectInfo = engine.request("project.create", project).await.unwrap();
+        let file = json!({ "file": sample });
+        let imported: Imported = engine.request("import.run", file).await.unwrap();
+        let open = json!({ "path": imported.path });
+        let program: ProgramInfo = engine.request("program.open", open).await.unwrap();
+        let _: AnalysisResult = engine.request("analysis.run", json!({})).await.unwrap();
+
+        let ida = functions().await.rows;
+        style("ghidra").await;
+        let ghidra = functions().await.rows;
+        assert_eq!(ida.len(), ghidra.len());
+        let unnamed: Vec<_> = ghidra
+            .iter()
+            .zip(&ida)
+            .filter(|(old, _)| old.name.starts_with("FUN_"))
+            .collect();
+        assert!(!unnamed.is_empty());
+        for current in ["ghidra", "ida"] {
+            style(current).await;
+            let _: ListingInfo = engine.request("listing.open", json!({})).await.unwrap();
+            for (old, new) in &unnamed {
+                assert!(new.name.starts_with("sub_") && old.address == new.address);
+                for text in [&old.name, &new.name, &new.name.to_lowercase()] {
+                    let text = json!({ "text": text });
+                    let found: Location = engine.request("goto", text).await.unwrap();
+                    assert_eq!(found.address, new.address);
+                }
+            }
+        }
+
+        // The style is IDA's now. What it shows can also be typed.
+        let decompile = async |address: &str| -> Decompiled {
+            let at = json!({ "address": address });
+            engine.request("decompile", at).await.unwrap()
+        };
+        // The variables in the statements, in the order in which they are used.
+        let variables = |code: &Decompiled| -> Vec<String> {
+            let starts = |line: &CodeLine| line.tokens.iter().any(|token| token.text == "{");
+            let block = code.lines.iter().position(starts).unwrap_or_default();
+            let empty = |line: &CodeLine| line.tokens.iter().all(|t| t.text.trim().is_empty());
+            let declarations = code.lines[block..].iter().position(empty);
+            tokens(code)
+                .filter(|(line, ..)| declarations.is_some_and(|lines| *line > block + lines))
+                .filter(|(.., token)| token.variable.is_some())
+                .map(|(.., token)| token.text.clone())
+                .collect()
+        };
+        let mut with_variables = None;
+        for (_, function) in unnamed.iter().filter(|(_, new)| !new.thunk).take(60) {
+            let code = decompile(&function.address).await;
+            assert_eq!(code.name, function.name);
+            let made_up = |text: &str| {
+                ["FUN_", "DAT_", "LAB_", "undefined8", "param_"]
+                    .iter()
+                    .any(|word| text.starts_with(word))
+            };
+            let left = tokens(&code).find(|(.., token)| made_up(&token.text));
+            assert!(left.is_none(), "{}: {left:?}", function.name);
+            let numbered: BTreeSet<_> = variables(&code)
+                .into_iter()
+                .filter(|name| name.starts_with('v') && name.len() < 4)
+                .collect();
+            if with_variables.is_none() && numbered.len() > 3 {
+                let first = numbered.into_iter().next().unwrap();
+                with_variables = Some((function.address.clone(), first));
+            }
+        }
+        let (address, variable) = with_variables.unwrap();
+        let named = |code: &Decompiled, name: &str| tokens(code).any(|(.., t)| t.text == name);
+        // Only the last code counts for changes.
+        let before = decompile(&address).await;
+        let rename = json!({ "function": address, "variable": variable, "name": "counter" });
+        let _: EditState = engine.request("variable.update", rename).await.unwrap();
+        let after = decompile(&address).await;
+        // The others keep their numbers, although the one with a name is declared somewhere else.
+        let expected: Vec<_> = variables(&before)
+            .into_iter()
+            .map(|name| {
+                if name == variable {
+                    "counter".into()
+                } else {
+                    name
+                }
+            })
+            .collect();
+        assert_eq!(variables(&after), expected);
+        style("ghidra").await;
+        assert!(named(&decompile(&address).await, "counter"));
+        style("ida").await;
+
+        let at = json!({ "address": address });
+        let here: ListingPage = engine.request("listing.at", at).await.unwrap();
+        let place = here.rows.iter().find_map(|row| row.place.as_ref());
+        assert!(place.is_some_and(|place| place.contains(':')));
+
+        let segments: Rows<Segment> = engine.request("segments", json!({})).await.unwrap();
+        // The analysis can add some.
+        assert!(segments.rows.len() >= program.blocks.len());
+        assert!(segments.rows.iter().any(|segment| segment.access == "R-X"));
+        let imports: Rows<Import> = engine.request("imports", json!({})).await.unwrap();
+        assert!(imports.rows.iter().all(|import| !import.name.is_empty()));
+        let exports: Rows<Export> = engine.request("exports", json!({})).await.unwrap();
+        // It is in a Windows program, and there it has libraries and a place to start.
+        assert!(!cfg!(windows) || (!imports.rows.is_empty() && !exports.rows.is_empty()));
+        let count = json!({ "count": 100 });
+        let parts: Vec<OverviewPart> = engine.request("overview", count).await.unwrap();
+        assert!(parts.iter().any(|part| part.kind == PartKind::Function));
+        assert!(parts.is_sorted_by(|a, b| a.start <= b.start) && parts[0].start == 0.);
+        engine.shut_down();
+    });
+}

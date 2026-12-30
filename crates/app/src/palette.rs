@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use engine::TokenColor;
+use engine::{PartKind, TokenColor};
 use gpui::{App, Hsla, rgb};
 use gpui_component::{
     Theme, ThemeMode,
@@ -49,6 +49,17 @@ impl Palette {
             arrow_taken: color(0x74ab78),
             arrow_not_taken: color(0xcf6f5d),
         }
+    }
+
+    /// The color for a part of the program in the strip that shows all of it.
+    pub fn part(kind: PartKind) -> Hsla {
+        color(match kind {
+            PartKind::Function => 0x5b9fb5,
+            PartKind::Code => 0xb0603a,
+            PartKind::Data => 0x9aa3ae,
+            PartKind::Text => 0xc9a55c,
+            PartKind::Unknown => 0x3d4756,
+        })
     }
 
     pub fn token(kind: TokenColor) -> Hsla {

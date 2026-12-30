@@ -12,7 +12,7 @@ use gpui::{App, AppContext, Context, Entity, EventEmitter, SharedString, TaskExt
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
-use crate::panels::thousands;
+use crate::{address::Look, panels::thousands, settings::Style};
 
 pub enum Phase {
     Starting,
@@ -49,6 +49,8 @@ pub enum SessionEvent {
     /// again.
     Renamed(NewName),
     Navigated,
+    /// The cursor went from a function to a place that has no decompiled code.
+    LeftFunctions,
     /// `Session::output` changed.
     ScriptOutput,
     /// A script was saved.
@@ -133,6 +135,7 @@ impl Session {
         match event {
             Event::Ready(info) => {
                 self.phase = Phase::Ready(info);
+                self.use_style(cx);
                 if let Some(project) = self.start_with.project.take() {
                     self.open_project_at(project, false, false, cx);
                 }
@@ -166,6 +169,30 @@ impl Session {
             }
         }
         cx.notify();
+    }
+
+    /// Has the engine write everything in the style that the settings say, and shows it that way.
+    pub fn use_style(&self, cx: &mut Context_) {
+        let params = json!({ "style": Style::of(cx).engine_name() });
+        let answer = self.request::<Value>("style.set", params);
+        cx.spawn(async move |this, cx| {
+            let answer = answer.await;
+            this.update(cx, |this, cx| match answer {
+                Ok(_) if this.program.is_some() => cx.emit(SessionEvent::ProgramChanged),
+                Ok(_) | Err(Error::Stopped) => {}
+                Err(error) => this.notice(Level::Error, error.to_string(), cx),
+            })
+        })
+        .detach_and_log_err(cx);
+    }
+
+    /// How to write addresses.
+    pub fn look(&self, cx: &App) -> Look {
+        let program = self.program.as_ref();
+        Look::new(
+            Style::of(cx),
+            program.map_or("", |program| program.language.as_str()),
+        )
     }
 
     pub fn is_ready(&self) -> bool {
@@ -483,7 +510,7 @@ impl Session {
                 this.notice(Level::Info, text, cx);
                 if saved.missing > 0 {
                     let text = format!(
-                        "{} changed bytes could not be put in the file. The Patches tab says why.",
+                        "{} changed bytes could not be put in the file. The list of patches says why.",
                         saved.missing
                     );
                     this.notice(Level::Error, text, cx);

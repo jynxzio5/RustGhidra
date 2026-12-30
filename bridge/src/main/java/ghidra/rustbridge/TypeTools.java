@@ -126,7 +126,7 @@ final class TypeTools {
 		DataType type = find(session.requireProgram(), string(p, "path"));
 		JsonObject o = new JsonObject();
 		o.addProperty("name", type.getName());
-		o.addProperty("source", source(type));
+		o.addProperty("source", session.style().source(type, source(type)));
 		return o;
 	}
 
@@ -232,7 +232,7 @@ final class TypeTools {
 	static List<DataType> define(Program program, String source, DataType edited)
 			throws BridgeException {
 		DataTypeManager types = program.getDataTypeManager();
-		List<DataType> parsed = read(types, source);
+		List<DataType> parsed = read(types, IdaTypes.toGhidra(types, source));
 		boolean named = edited != null &&
 			parsed.stream().anyMatch(type -> type.getName().equals(cName(edited.getName())));
 		// Editing one type under a new name is a rename, not a second type.
@@ -518,7 +518,7 @@ final class TypeTools {
 		o.addProperty("function", function != null);
 		if (function != null) {
 			String name = function.getName();
-			String prototype = function.getPrototypeString(false, false);
+			String prototype = session.style().exactSignature(function);
 			o.addProperty("text", NAME.matcher(name).matches() ? prototype
 					: prototype.replace(name, "name"));
 			return o;
@@ -528,7 +528,8 @@ final class TypeTools {
 				"This is code. Go to the start of the function to change its signature");
 		}
 		Data data = program.getListing().getDefinedDataContaining(address);
-		o.addProperty("text", data == null ? "" : data.getDataType().getDisplayName());
+		o.addProperty("text", data == null ? ""
+				: session.style().exactType(data.getDataType()));
 		return o;
 	}
 
@@ -539,7 +540,7 @@ final class TypeTools {
 		Function function = program.getFunctionManager().getFunctionAt(address);
 		return change(function == null ? "Set Data Type" : "Set Signature", () -> {
 			if (function != null) {
-				applySignature(program, function, text);
+				applySignature(program, function, session.style().readSignature(function, text));
 			}
 			else {
 				applyData(program, address, text);
@@ -568,7 +569,7 @@ final class TypeTools {
 	static DataType parse(Program program, String text) throws BridgeException {
 		DataTypeManager types = program.getDataTypeManager();
 		try {
-			return readC(text,
+			return readC(IdaTypes.toGhidra(types, text),
 				c -> new DataTypeParser(types, types, null, AllowedDataTypes.FIXED_LENGTH).parse(c));
 		}
 		catch (Exception e) {
@@ -579,7 +580,9 @@ final class TypeTools {
 	}
 
 	static void applySignature(Program program, Function function, String text) throws Exception {
-		FunctionDefinitionDataType signature = readC(text,
+		String convention = IdaCode.wantedConvention(function, text);
+		FunctionDefinitionDataType signature = readC(
+			IdaTypes.toGhidra(program.getDataTypeManager(), IdaCode.withoutConvention(text)),
 			c -> new FunctionSignatureParser(program.getDataTypeManager(), null)
 					.parse(function.getSignature(), c));
 		var command = new ApplyFunctionSignatureCmd(function.getEntryPoint(), signature,
@@ -587,6 +590,9 @@ final class TypeTools {
 			FunctionRenameOption.RENAME);
 		if (!command.applyTo(program)) {
 			throw new BridgeException("rejected", command.getStatusMsg());
+		}
+		if (convention != null) {
+			function.setCallingConvention(convention);
 		}
 	}
 

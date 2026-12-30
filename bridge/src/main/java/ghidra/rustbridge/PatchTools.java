@@ -56,7 +56,8 @@ final class PatchTools {
 		}));
 		r.put("patch.apply", new Route(Lane.JOB, (p, m) -> apply(p)));
 		r.put("patch.revert", new Route(Lane.JOB, (p, m) -> revert(p)));
-		r.put("patches", new Route(Lane.QUERY, (p, m) -> list(session.requireProgram())));
+		r.put("patches", new Route(Lane.QUERY, (p, m) -> list(session.requireProgram(),
+			session.style())));
 		r.put("patch.save", new Route(Lane.JOB, this::save));
 		return r;
 	}
@@ -289,14 +290,15 @@ final class PatchTools {
 			"processor, or not written the way the listing writes it");
 	}
 
-	private static final List<String> SIZES =
+	static final List<String> SIZES =
 		List.of("byte", "word", "dword", "qword", "tbyte", "xmmword", "ymmword", "zmmword");
 	private static final Pattern WORD = Pattern.compile("0[xX][0-9a-fA-F]+|[A-Za-z_][\\w.$@?]*");
 
 	/** The assembler only knows words the way the listing writes them. */
 	private static String spell(Program program, String line) {
 		boolean upper = isX86(program);
-		return WORD.matcher(line).replaceAll(match -> {
+		String known = upper ? IdaAssembly.toGhidra(program, line) : line;
+		return WORD.matcher(known).replaceAll(match -> {
 			String word = match.group();
 			String lower = word.toLowerCase(Locale.ROOT);
 			boolean keep = program.getSymbolTable().getSymbols(word).hasNext();
@@ -605,7 +607,7 @@ final class PatchTools {
 	}
 
 	/** Neighbouring changed bytes make one row. */
-	static JsonObject list(Program program) throws Exception {
+	static JsonObject list(Program program, Style style) throws Exception {
 		JsonArray rows = new JsonArray();
 		boolean truncated = false;
 		IntPropertyMap originals = program.getUsrPropertyManager().getIntPropertyMap(ORIGINALS);
@@ -617,7 +619,7 @@ final class PatchTools {
 			while (addresses.hasNext()) {
 				Address at = addresses.next();
 				if (start != null && !at.equals(last.next())) {
-					rows.add(row(program, start, last, original));
+					rows.add(row(program, start, last, original, style));
 					start = null;
 				}
 				if (start == null) {
@@ -632,7 +634,7 @@ final class PatchTools {
 				last = at;
 			}
 			if (start != null) {
-				rows.add(row(program, start, last, original));
+				rows.add(row(program, start, last, original, style));
 			}
 		}
 		JsonObject o = new JsonObject();
@@ -642,7 +644,7 @@ final class PatchTools {
 	}
 
 	private static JsonObject row(Program program, Address start, Address last,
-			StringBuilder original) {
+			StringBuilder original, Style style) {
 		JsonObject o = new JsonObject();
 		int length = (int) last.subtract(start) + 1;
 		o.addProperty("address", start.toString());
@@ -650,9 +652,9 @@ final class PatchTools {
 		o.addProperty("original", spaced(original.toString()));
 		o.addProperty("patched", spaced(hex(program, start, length)));
 		CodeUnit unit = program.getListing().getCodeUnitContaining(start);
-		o.addProperty("text", unit == null ? "" : unit.toString());
+		o.addProperty("text", unit == null ? "" : style.line(unit));
 		Function function = program.getFunctionManager().getFunctionContaining(start);
-		o.addProperty("function", function == null ? "" : function.getName(true));
+		o.addProperty("function", function == null ? "" : style.name(function));
 		o.addProperty("caution", caution(program, start, last));
 		return o;
 	}
@@ -661,7 +663,7 @@ final class PatchTools {
 	private JsonElement revert(JsonObject p) throws Exception {
 		Program program = session.requireEditable();
 		String start = address(program, string(p, "address")).toString();
-		for (JsonElement row : list(program).getAsJsonArray("rows")) {
+		for (JsonElement row : list(program, Style.GHIDRA).getAsJsonArray("rows")) {
 			JsonObject patch = row.getAsJsonObject();
 			if (patch.get("address").getAsString().equals(start)) {
 				byte[] bytes = parseBytes(patch.get("original").getAsString());
@@ -699,7 +701,7 @@ final class PatchTools {
 		if (Session.imported(program).canExecute()) {
 			file.setExecutable(true);
 		}
-		JsonObject o = list(program);
+		JsonObject o = list(program, Style.GHIDRA);
 		o.addProperty("file", file.toString());
 		o.addProperty("missing", missing(program, file));
 		return o;

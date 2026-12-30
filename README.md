@@ -11,8 +11,8 @@
 [![Licence](https://img.shields.io/github/license/jynxzio5/rustGhidra?label=licence&color=257de0)](LICENSE)
 
 [Download](#download) · [What it does](#what-it-does) · [Speed](#speed) ·
-[AI agents](#for-ai-agents) · [Languages](#what-is-written-in-what) ·
-[Build it yourself](#build-it-yourself)
+[IDA style](#ida-style) · [AI agents](#for-ai-agents) ·
+[Languages](#what-is-written-in-what) · [Build it yourself](#build-it-yourself)
 
 </div>
 
@@ -36,7 +36,9 @@ menu. Every push to `main` publishes a new version for Windows and Linux.
 - C code also for functions with broken instructions, as in packed programs, for the `switch`es of
   debug builds, and with SSE instructions that Ghidra gets wrong
 - Structures, enums and other types, edited as C
-- Functions, symbols, strings, references and bytes, all with filters
+- Functions, symbols, strings, segments, imports, exports, references and bytes, with filters
+- An [IDA style](#ida-style) for people who are used to IDA: its layout, window names, shortcuts, and
+  names such as `sub_401000`
 - Finds the short strings Ghidra leaves out, such as `"key"` or `"GET"`, and shows them in the C code
 - Rename, retype, comment, undo and redo, saved in a project. Saving keeps what you can undo
 - Give a number in the C code a name, split a variable that is used for several things, and fold
@@ -126,9 +128,47 @@ script could do that.
 | F | Fold a block of C code | Shift+F | Fold all blocks |
 | S | Split a variable | | |
 
+The [IDA style](#ida-style) has keys of its own.
+
 Double-click a function in the decompiler to follow it, or a type in the Types tab to edit it. Shift
 and the wheel scroll sideways. In the graph, drag to move around, and hold Ctrl with the wheel to
 zoom.
+
+## IDA style
+
+Choose View > IDA style to switch it on or off. The app remembers it.
+
+| Assembly | C code |
+| --- | --- |
+| ![Assembly in the IDA style. All views are tabs, and a strip above them shows the whole program](docs/ida.png) | ![C code in the IDA style, with names such as a1 and v5](docs/ida-code.png) |
+
+- The views are tabs next to a list of functions, with names such as IDA View-A, Pseudocode-A, Hex
+  View-1 and Local Types. A strip above them shows the whole program, and a click goes there
+- Things without a name are called `sub_401000`, `loc_401020` or `dword_403000`, and assembly looks
+  like `mov eax, [rbp+var_18]`
+- C code has variables such as `a1` and `v5`, types such as `__int64` and `_DWORD`, and says where a
+  variable is kept, as in `int v5; // eax`
+
+Only the looks change. The project stays the same, so you can switch at any time, and Ghidra can
+still open it. Go to and the filters understand the names of both styles, whichever is on:
+`sub_401000` and `FUN_00401000` find the same function. You can also type types, signatures and
+instructions the way they are shown.
+
+| Key | Action | Key | Action |
+| --- | --- | --- | --- |
+| G | Go to address or name | Esc / Ctrl+Enter | Back / forward |
+| F5 | C code | Tab | Assembly or C code |
+| Space | Text or graph | X | Show xrefs |
+| N | Rename | Y | Set a type |
+| ; or : or / | Comment | Ctrl+W | Save |
+| Shift+F12 | Strings | Shift+F7 or Ctrl+S | Segments |
+| Shift+F3 or Ctrl+P | Functions | Shift+F4 or Ctrl+L | Names |
+| Ctrl+E | Exports | Shift+F1 or Shift+F9 | Local Types |
+| Ctrl+Alt+K | Patch an instruction | F2 | Patch bytes |
+| Shift+S | Split a variable | Insert | New type |
+| Shift+F2 | New script | Ctrl+Z / Ctrl+Y | Undo / redo |
+
+rustGhidra has nothing to do with IDA or its maker, Hex-Rays, and contains nothing from them.
 
 ## Cleaning up C code
 

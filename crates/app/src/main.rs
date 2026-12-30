@@ -1,17 +1,22 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod actions;
+mod address;
 mod folding;
 mod graph_layout;
+mod names;
 mod palette;
 mod panels;
 mod scroller;
 mod session;
+mod settings;
+mod views;
 mod workspace;
 
 use gpui::{App, AppContext, Bounds, WindowBounds, WindowOptions, px, size};
 use gpui_component::{Root, TitleBar};
 use session::StartWith;
+use settings::Settings;
 use workspace::Workspace;
 
 /// Usage: `rustghidra [project.gpr [/program/in/project]]`
@@ -28,7 +33,9 @@ fn main() {
         .run(move |cx: &mut App| {
             gpui_component::init(cx);
             palette::apply(cx);
-            actions::bind_keys(cx);
+            let settings = Settings::load();
+            actions::bind_keys(settings.style, cx);
+            cx.set_global(settings);
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
                     cx.quit();

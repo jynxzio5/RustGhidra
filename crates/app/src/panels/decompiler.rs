@@ -24,6 +24,8 @@ use crate::{
     folding::Folding,
     palette::Palette,
     session::{NewName, Renamed, Session, SessionEvent},
+    settings::Style,
+    views::View,
 };
 
 /// How long a function may take before the panel asks whether to go on, in seconds.
@@ -91,16 +93,12 @@ struct GivenUp {
     seconds: u32,
 }
 
-dock_panel!(DecompilerPanel, "decompiler", |this, _cx| match (
-    &this.working,
-    &this.code,
-    &this.shows_given_up
-) {
-    (Some(Working { function, .. }), ..) | (_, None, Some(function)) => {
-        format!("Decompiler: {}", function.name)
+dock_panel!(DecompilerPanel, "decompiler", |this, cx| {
+    let title = View::Decompiler.title(Style::of(cx));
+    match this.function_name() {
+        Some(name) if Style::of(cx) == Style::Standard => format!("{title}: {name}"),
+        _ => title.to_string(),
     }
-    (_, Some(code), _) => format!("Decompiler: {}", code.name),
-    _ => "Decompiler".to_string(),
 });
 
 impl DecompilerPanel {
@@ -136,6 +134,16 @@ impl DecompilerPanel {
         }
     }
 
+    fn function_name(&self) -> Option<&str> {
+        match (&self.working, &self.code, &self.shows_given_up) {
+            (Some(Working { function, .. }), ..) | (_, None, Some(function)) => {
+                Some(&function.name)
+            }
+            (_, Some(code), _) => Some(&code.name),
+            _ => None,
+        }
+    }
+
     pub fn target(&self) -> Option<&Target> {
         self.target.as_ref()
     }
@@ -166,6 +174,10 @@ impl DecompilerPanel {
                 None => {
                     this.stop_working(cx);
                     this.show_message(Some("The cursor is not in a function".into()), cx);
+                    if !changed {
+                        this.session
+                            .update(cx, |_, cx| cx.emit(SessionEvent::LeftFunctions));
+                    }
                 }
             })
             .ok();

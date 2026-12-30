@@ -1,3 +1,4 @@
+mod band;
 mod decompiler;
 mod graph;
 mod hex;
@@ -6,6 +7,7 @@ mod output;
 mod project;
 mod tables;
 
+pub use band::Band;
 pub use decompiler::{DecompilerPanel, Target, thousands};
 pub use graph::GraphPanel;
 pub use hex::HexPanel;

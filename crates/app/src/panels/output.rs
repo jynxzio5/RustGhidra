@@ -5,7 +5,11 @@ use gpui::{
 use gpui_component::input::{Editor, EditorState};
 
 use super::{dock_panel, empty};
-use crate::session::{Session, SessionEvent};
+use crate::{
+    session::{Session, SessionEvent},
+    settings::Style,
+    views::View,
+};
 
 /// What the last script printed.
 pub struct OutputPanel {
@@ -14,7 +18,8 @@ pub struct OutputPanel {
     text: Entity<EditorState>,
 }
 
-dock_panel!(OutputPanel, "output", |_this, _cx| "Output");
+dock_panel!(OutputPanel, "output", |_this, cx| View::Output
+    .title(Style::of(cx)));
 
 impl OutputPanel {
     pub fn new(session: Entity<Session>, window: &mut Window, cx: &mut Context<Self>) -> Self {

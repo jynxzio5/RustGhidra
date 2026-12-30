@@ -21,7 +21,10 @@ use gpui_component::{
     button::{Button, ButtonVariants},
     checkbox::Checkbox,
     dialog::DialogFooter,
-    dock::{DockArea, DockLayout, DockPlacement, DockSkin, Panel, panel_handle},
+    dock::{
+        BasePanelView, DockArea, DockLayout, DockPlacement, DockSkin, PaneRef, Panel, PanelId,
+        panel_handle,
+    },
     h_flex,
     input::{Editor, EditorState, Input, InputEvent, InputState},
     menu::DropdownMenu,
@@ -33,10 +36,12 @@ use serde_json::{Map, Value, json};
 use crate::{
     actions::*,
     panels::{
-        DecompilerPanel, GraphPanel, HexPanel, ListingPanel, OutputPanel, ProjectPanel, TableKind,
-        TablePanel, Target,
+        Band, DecompilerPanel, GraphPanel, HexPanel, ListingPanel, OutputPanel, ProjectPanel,
+        TableKind, TablePanel, Target,
     },
     session::{Direction, Level, NewName, Phase, Renamed, Session, SessionEvent, StartWith},
+    settings::{Settings, Style},
+    views::View,
 };
 
 /// Twice as large as it is shown, for screens with a high resolution.
@@ -49,14 +54,33 @@ pub struct Workspace {
     session: Entity<Session>,
     focus: FocusHandle,
     dock: Entity<DockArea>,
-    listing: Entity<ListingPanel>,
-    graph: Entity<GraphPanel>,
+    views: [Shown; View::ALL.len()],
+    band: Entity<Band>,
     decompiler: Entity<DecompilerPanel>,
     references: Entity<TablePanel>,
-    output: Entity<OutputPanel>,
     go_to: Entity<InputState>,
     /// Set once the user has said what to do with unsaved edits, so closing goes through.
     may_close: Rc<Cell<bool>>,
+}
+
+/// A view with what it takes to show it and to give it the keyboard.
+struct Shown {
+    view: View,
+    panel: Arc<dyn BasePanelView>,
+    id: PanelId,
+    focus: FocusHandle,
+}
+
+impl Shown {
+    fn new<P: Panel>(view: View, panel: &Entity<P>, cx: &App) -> Self {
+        Self {
+            view,
+            // The handle is what lets the tab show the panel's own title.
+            panel: panel_handle(panel.clone()),
+            id: panel.entity_id().into(),
+            focus: panel.read(cx).focus_handle(cx),
+        }
+    }
 }
 
 impl Workspace {
@@ -67,35 +91,24 @@ impl Workspace {
         let decompiler = cx.new(|cx| DecompilerPanel::new(session.clone(), cx));
         let hex = cx.new(|cx| HexPanel::new(session.clone(), cx));
         let project = cx.new(|cx| ProjectPanel::new(session.clone(), cx));
-        let mut table = |kind| cx.new(|cx| TablePanel::new(kind, session.clone(), window, cx));
-        let functions = table(TableKind::Functions);
-        let symbols = table(TableKind::Symbols);
-        let types = table(TableKind::Types);
-        let strings = table(TableKind::Strings);
-        let references = table(TableKind::References);
-        let patches = table(TableKind::Patches);
-        let scripts = table(TableKind::Scripts);
         let output = cx.new(|cx| OutputPanel::new(session.clone(), window, cx));
-
-        let (dock, _skin) = DockSkin::dock_area("main", Some(1), window, cx);
-        dock.update(cx, |dock, cx| {
-            let center = DockLayout::h_split()
-                .child(tab(tab(DockLayout::tabs(), &listing, cx), &graph, cx), None)
-                .child(tab(DockLayout::tabs(), &decompiler, cx), Some(px(560.)));
-            dock.set_center(center, window, cx);
-            let tables = tab(tab(DockLayout::tabs(), &functions, cx), &symbols, cx);
-            let tables = tab(tables, &types, cx);
-            let left = DockLayout::v_split()
-                .child(tab(DockLayout::tabs(), &project, cx), Some(px(240.)))
-                .child(tables, None);
-            dock.set_dock(DockPlacement::Left, left, window, cx);
-            dock.set_dock_size(DockPlacement::Left, px(330.), window, cx);
-            let bottom = tab(tab(DockLayout::tabs(), &strings, cx), &references, cx);
-            let bottom = tab(tab(bottom, &hex, cx), &patches, cx);
-            let bottom = tab(tab(bottom, &scripts, cx), &output, cx);
-            dock.set_dock(DockPlacement::Bottom, bottom, window, cx);
-            dock.set_dock_size(DockPlacement::Bottom, px(230.), window, cx);
+        let references =
+            cx.new(|cx| TablePanel::new(TableKind::References, session.clone(), window, cx));
+        let band = cx.new(|cx| Band::new(session.clone(), cx));
+        let views = View::ALL.map(|view| match view {
+            View::Listing => Shown::new(view, &listing, cx),
+            View::Graph => Shown::new(view, &graph, cx),
+            View::Decompiler => Shown::new(view, &decompiler, cx),
+            View::Bytes => Shown::new(view, &hex, cx),
+            View::Project => Shown::new(view, &project, cx),
+            View::Output => Shown::new(view, &output, cx),
+            View::Table(TableKind::References) => Shown::new(view, &references, cx),
+            View::Table(kind) => {
+                let table = cx.new(|cx| TablePanel::new(kind, session.clone(), window, cx));
+                Shown::new(view, &table, cx)
+            }
         });
+        let (dock, _skin) = DockSkin::dock_area("main", Some(1), window, cx);
 
         let go_to = cx.new(|cx| InputState::new(window, cx).placeholder("Go to address or symbol"));
         cx.subscribe_in(&go_to, window, |this, input, event, window, cx| {
@@ -106,6 +119,9 @@ impl Workspace {
                         .update(cx, |session, cx| session.go_to(text, cx));
                     input.update(cx, |input, cx| input.set_value("", window, cx));
                     window.focus(&this.focus, cx);
+                    if Style::of(cx) == Style::Ida {
+                        this.show_code(window, cx);
+                    }
                 }
             }
         })
@@ -126,18 +142,181 @@ impl Workspace {
 
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
-        Self {
+        let this = Self {
             session,
             focus,
             dock,
-            listing,
-            graph,
+            views,
+            band,
             decompiler,
             references,
-            output,
             go_to,
             may_close,
+        };
+        this.arrange(Style::of(cx), window, cx);
+        this
+    }
+
+    //---- Views ------------------------------------------------------------------------------
+
+    /// Puts every view in the place that it has in a style.
+    fn arrange(&self, style: Style, window: &mut Window, cx: &mut Context<Self>) {
+        use TableKind::*;
+        let tabs = |views: &[View]| {
+            views.iter().fold(DockLayout::tabs(), |tabs, &view| {
+                tabs.panel_view(self.shown(view).panel.clone(), cx)
+            })
+        };
+        let (left, left_width, center, bottom, bottom_height) = match style {
+            Style::Standard => (
+                DockLayout::v_split()
+                    .child(tabs(&[View::Project]), Some(px(240.)))
+                    .child(tabs(&[Functions, Symbols, Types].map(View::Table)), None),
+                px(330.),
+                DockLayout::h_split()
+                    .child(tabs(&[View::Listing, View::Graph]), None)
+                    .child(tabs(&[View::Decompiler]), Some(px(560.))),
+                tabs(&[
+                    View::Table(Strings),
+                    View::Table(References),
+                    View::Table(Segments),
+                    View::Table(Imports),
+                    View::Table(Exports),
+                    View::Bytes,
+                    View::Table(Patches),
+                    View::Table(Scripts),
+                    View::Output,
+                ]),
+                px(230.),
+            ),
+            Style::Ida => (
+                DockLayout::v_split()
+                    .child(tabs(&[View::Table(Functions)]), None)
+                    .child(tabs(&[View::Project]), Some(px(170.))),
+                px(330.),
+                DockLayout::h_split().child(
+                    tabs(&[
+                        View::Listing,
+                        View::Graph,
+                        View::Decompiler,
+                        View::Bytes,
+                        View::Table(Types),
+                        View::Table(Strings),
+                        View::Table(Imports),
+                        View::Table(Exports),
+                        View::Table(Symbols),
+                        View::Table(Segments),
+                    ]),
+                    None,
+                ),
+                tabs(&[
+                    View::Output,
+                    View::Table(References),
+                    View::Table(Patches),
+                    View::Table(Scripts),
+                ]),
+                px(170.),
+            ),
+        };
+        self.dock.update(cx, |dock, cx| {
+            dock.set_center(center, window, cx);
+            dock.set_dock(DockPlacement::Left, left, window, cx);
+            dock.set_dock_size(DockPlacement::Left, left_width, window, cx);
+            dock.set_dock(DockPlacement::Bottom, bottom, window, cx);
+            dock.set_dock_size(DockPlacement::Bottom, bottom_height, window, cx);
+        });
+    }
+
+    fn shown(&self, view: View) -> &Shown {
+        self.views
+            .iter()
+            .find(|shown| shown.view == view)
+            .expect("every view is made at the start")
+    }
+
+    /// Brings a view to the front, without the keyboard.
+    fn reveal(&self, view: View, window: &mut Window, cx: &mut Context<Self>) {
+        let id = self.shown(view).id;
+        self.dock.update(cx, |dock, cx| {
+            for side in [DockPlacement::Left, DockPlacement::Bottom] {
+                let has_it = dock
+                    .layout(side)
+                    .is_some_and(|tree| tree.find_panel_node(id).is_some());
+                if has_it && !dock.is_dock_open(side) {
+                    dock.toggle_dock(side, window, cx);
+                }
+            }
+            dock.select_panel(id, window, cx);
+        });
+    }
+
+    fn show(&self, view: View, window: &mut Window, cx: &mut Context<Self>) {
+        self.reveal(view, window, cx);
+        window.focus(&self.shown(view).focus, cx);
+    }
+
+    /// Whether a view is in front of the others in its place.
+    fn is_in_front(&self, view: View, cx: &App) -> bool {
+        let id = self.shown(view).id;
+        let dock = self.dock.read(cx);
+        let mut found = false;
+        for side in [
+            DockPlacement::Center,
+            DockPlacement::Left,
+            DockPlacement::Bottom,
+        ] {
+            if let Some(tree) = dock.layout(side) {
+                tree.root().walk(&mut |node| {
+                    if let PaneRef::Tabs { panels, active_ix } = node.kind() {
+                        found |= panels.get(active_ix) == Some(&id);
+                    }
+                });
+            }
         }
+        found
+    }
+
+    /// Shows the place of the cursor: in the view that has the code now, or else in the listing.
+    fn show_code(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let now = View::CODE
+            .into_iter()
+            .find(|&view| self.is_in_front(view, cx));
+        self.show(now.unwrap_or(View::Listing), window, cx);
+    }
+
+    /// Switches between assembly and C code.
+    fn toggle_code(&mut self, _: &ToggleCode, window: &mut Window, cx: &mut Context<Self>) {
+        let in_decompiler = self
+            .shown(View::Decompiler)
+            .focus
+            .contains_focused(window, cx);
+        let view = if in_decompiler {
+            View::Listing
+        } else {
+            View::Decompiler
+        };
+        self.show(view, window, cx);
+    }
+
+    /// Changes between our own style and that of IDA, and remembers it.
+    fn switch_style(&mut self, _: &SwitchStyle, window: &mut Window, cx: &mut Context<Self>) {
+        let style = match Style::of(cx) {
+            Style::Standard => Style::Ida,
+            Style::Ida => Style::Standard,
+        };
+        let settings = Settings { style };
+        let saved = settings.save();
+        cx.set_global(settings);
+        bind_keys(style, cx);
+        self.arrange(style, window, cx);
+        self.session.update(cx, |session, cx| {
+            session.use_style(cx);
+            if let Err(error) = saved {
+                let text = format!("The setting is on until you quit. Not saved: {error}");
+                session.notice(Level::Error, text, cx);
+            }
+        });
+        cx.notify();
     }
 
     fn on_session_event(
@@ -164,6 +343,12 @@ impl Workspace {
                     .is_some_and(|info| info.analyzed);
                 if !analyzed {
                     self.choose_analysis(window, cx);
+                }
+            }
+            SessionEvent::LeftFunctions => {
+                // There is only room for one of them in the IDA style.
+                if Style::of(cx) == Style::Ida && self.is_in_front(View::Decompiler, cx) {
+                    self.show(View::Listing, window, cx);
                 }
             }
             _ => {}
@@ -419,7 +604,7 @@ impl Workspace {
                     });
                 }
                 None => session.update(cx, |session, cx| {
-                    let hint = "Click a name or a number in the decompiler first";
+                    let hint = "Click a name or a number in the C code first";
                     session.notice(Level::Info, hint, cx);
                 }),
             }
@@ -466,7 +651,7 @@ impl Workspace {
                     Some(Target::Variable { name, .. }) => {
                         format!("{name} is the same thing everywhere, so it cannot be split")
                     }
-                    _ => "Click a variable in the decompiler first".to_string(),
+                    _ => "Click a variable in the C code first".to_string(),
                 };
                 session.notice(Level::Info, hint, cx);
             }),
@@ -605,14 +790,12 @@ impl Workspace {
         let script = session
             .read(cx)
             .request::<Script>("script.source", json!({ "script": script }));
-        let dock = self.dock.clone();
-        let output = self.output.entity_id();
+        let this = cx.weak_entity();
         self.when_known(script, window, cx, move |script, window, cx| {
             let (asks, title) = (script.asks, format!("Run {}", script.name));
             let run = move |arguments: String, window: &mut Window, cx: &mut App| {
-                dock.update(cx, |dock, cx| {
-                    dock.select_panel(output.into(), window, cx);
-                });
+                this.update(cx, |this, cx| this.reveal(View::Output, window, cx))
+                    .ok();
                 let (script, arguments) = (script.clone(), split_arguments(&arguments));
                 session.update(cx, |s, cx| s.run_script(script, arguments, cx));
             };
@@ -802,27 +985,14 @@ impl Workspace {
         };
         self.references
             .update(cx, |panel, cx| panel.show_references_to(address, cx));
-        let panel = self.references.entity_id().into();
-        self.dock.update(cx, |dock, cx| {
-            if !dock.is_dock_open(DockPlacement::Bottom) {
-                dock.toggle_dock(DockPlacement::Bottom, window, cx);
-            }
-            dock.select_panel(panel, window, cx);
-        });
+        self.reveal(View::Table(TableKind::References), window, cx);
     }
 
     /// Switches between the listing and the graph, like the space bar in other tools.
     fn toggle_graph(&mut self, _: &ToggleGraph, window: &mut Window, cx: &mut Context<Self>) {
-        let graph = self.graph.focus_handle(cx);
-        let (panel, focus) = if graph.contains_focused(window, cx) {
-            (self.listing.entity_id(), self.listing.focus_handle(cx))
-        } else {
-            (self.graph.entity_id(), graph)
-        };
-        self.dock.update(cx, |dock, cx| {
-            dock.select_panel(panel.into(), window, cx);
-        });
-        window.focus(&focus, cx);
+        let in_graph = self.shown(View::Graph).focus.contains_focused(window, cx);
+        let view = if in_graph { View::Listing } else { View::Graph };
+        self.show(view, window, cx);
     }
 
     fn copy_address(&mut self, _: &CopyAddress, _: &mut Window, cx: &mut Context<Self>) {
@@ -843,6 +1013,7 @@ impl Workspace {
             session.can_go(Direction::Back),
             session.can_go(Direction::Forward),
         );
+        let style = Style::of(cx);
         let menu_button = |name: &'static str| Button::new(name).label(name).ghost().xsmall();
         let undo_label = labelled("Undo", edit.undo_name.as_deref());
         let redo_label = labelled("Redo", edit.redo_name.as_deref());
@@ -893,7 +1064,15 @@ impl Workspace {
                         .menu_with_enable("Forward", Box::new(GoForward), can_forward)
                         .separator()
                         .menu_with_enable("Show references", Box::new(ShowReferences), has_program)
-                        .menu_with_enable("Listing or graph", Box::new(ToggleGraph), has_program)
+                        .menu_with_enable("Assembly or graph", Box::new(ToggleGraph), has_program)
+                }))
+                .child(menu_button("View").dropdown_menu(move |menu, _, _| {
+                    let menu = menu
+                        .menu_with_check("IDA style", style == Style::Ida, Box::new(SwitchStyle))
+                        .separator();
+                    View::ALL.into_iter().fold(menu, |menu, view| {
+                        menu.menu(view.title(style), Box::new(Show(view)))
+                    })
                 }))
                 .child(menu_button("Analysis").dropdown_menu(move |menu, _, _| {
                     menu.menu_with_enable("Analyze…", Box::new(Analyze), idle && has_program)
@@ -909,6 +1088,10 @@ impl Workspace {
 
     fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let session = self.session.read(cx);
+        let (back, forward) = match Style::of(cx) {
+            Style::Standard => ("Back (Alt+Left)", "Forward (Alt+Right)"),
+            Style::Ida => ("Back (Esc)", "Forward (Ctrl+Enter)"),
+        };
         let button = |id: &'static str, icon: IconName, tip: &'static str| {
             Button::new(id).icon(icon).ghost().small().tooltip(tip)
         };
@@ -919,12 +1102,12 @@ impl Workspace {
             .border_b_1()
             .border_color(cx.theme().border)
             .child(
-                button("back", IconName::ArrowLeft, "Back (Alt+Left)")
+                button("back", IconName::ArrowLeft, back)
                     .disabled(!session.can_go(Direction::Back))
                     .on_click(|_, window, cx| window.dispatch_action(Box::new(GoBack), cx)),
             )
             .child(
-                button("forward", IconName::ArrowRight, "Forward (Alt+Right)")
+                button("forward", IconName::ArrowRight, forward)
                     .disabled(!session.can_go(Direction::Forward))
                     .on_click(|_, window, cx| window.dispatch_action(Box::new(GoForward), cx)),
             )
@@ -1001,13 +1184,12 @@ impl Workspace {
                             }),
                     )
             }))
-            .children(session.cursor().cloned())
+            .children(
+                session
+                    .cursor()
+                    .map(|address| session.look(cx).address(address)),
+            )
     }
-}
-
-/// Adds a panel to a tab group. The handle is what lets the tab show the panel's own title.
-fn tab<P: Panel>(tabs: DockLayout, panel: &Entity<P>, cx: &App) -> DockLayout {
-    tabs.panel_view(panel_handle(panel.clone()), cx)
 }
 
 fn labelled(verb: &str, name: Option<&str>) -> SharedString {
@@ -1477,6 +1659,10 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::show_references))
             .on_action(cx.listener(Self::copy_address))
             .on_action(cx.listener(Self::toggle_graph))
+            .on_action(cx.listener(Self::toggle_code))
+            .on_action(cx.listener(Self::switch_style))
+            .on_action(cx.listener(|this, show: &Show, window, cx| this.show(show.0, window, cx)))
+            .on_action(cx.listener(|this, _: &ShowCode, window, cx| this.show_code(window, cx)))
             .on_action(cx.listener(|this, _: &Analyze, window, cx| {
                 this.choose_analysis(window, cx);
             }))
@@ -1512,6 +1698,9 @@ impl Render for Workspace {
             }))
             .child(self.render_title_bar(cx))
             .child(self.render_toolbar(cx))
+            .when(Style::of(cx) == Style::Ida, |window| {
+                window.child(self.band.clone())
+            })
             .child(div().flex_1().min_h_0().child(self.dock.clone()))
             .child(self.render_status_bar(cx))
     }

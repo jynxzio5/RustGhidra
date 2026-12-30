@@ -185,6 +185,12 @@ pub struct ListingRow {
     pub detail: Option<String>,
     #[serde(default)]
     pub xrefs: usize,
+    /// The address with the segment it is in. Only the IDA style has this and `uses`.
+    #[serde(default)]
+    pub place: Option<String>,
+    /// Some of the places that refer to it.
+    #[serde(default)]
+    pub uses: Option<String>,
     #[serde(default)]
     pub bytes: Option<String>,
     #[serde(default)]
@@ -256,6 +262,9 @@ pub struct Function {
     pub address: String,
     pub name: String,
     pub signature: String,
+    /// The part of memory it is in.
+    #[serde(default)]
+    pub segment: String,
     pub size: u64,
     pub thunk: bool,
 }
@@ -270,6 +279,58 @@ pub struct Symbol {
     pub source: String,
     pub external: bool,
     pub exported: bool,
+}
+
+/// A part of memory.
+#[derive(Clone, Debug, Deserialize)]
+pub struct Segment {
+    pub name: String,
+    pub start: String,
+    /// The last address in it.
+    pub end: String,
+    pub size: u64,
+    /// `R`, `W` and `X`, each with a `-` in its place if it is not allowed.
+    pub access: String,
+    pub class: String,
+    pub comment: Option<String>,
+}
+
+/// Something the program takes from a library.
+#[derive(Clone, Debug, Deserialize)]
+pub struct Import {
+    /// The place in the program that holds the address of it.
+    pub address: String,
+    pub name: String,
+    pub library: String,
+    pub ordinal: Option<u64>,
+}
+
+/// Something that others can use.
+#[derive(Clone, Debug, Deserialize)]
+pub struct Export {
+    pub address: String,
+    pub name: String,
+    pub ordinal: Option<u64>,
+}
+
+/// What there is in one of many equal parts of a program.
+#[derive(Clone, Debug, Deserialize)]
+pub struct OverviewPart {
+    pub address: String,
+    pub kind: PartKind,
+    /// How much of the program is before it, from 0 to 1.
+    pub start: f64,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PartKind {
+    Function,
+    /// Code that is in no function.
+    Code,
+    Data,
+    Text,
+    Unknown,
 }
 
 /// A structure, union, enum, typedef or function type the program knows.

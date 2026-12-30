@@ -11,43 +11,17 @@ use serde_json::json;
 
 use super::{ROW_HEIGHT, RowScroll, RowView, dock_panel, empty, listing::mono, row_view};
 use crate::{
+    address::Address,
     palette::Palette,
     session::{Session, SessionEvent},
+    settings::Style,
+    views::View,
 };
 
 const BYTES_PER_ROW: u64 = 16;
 const ROWS_PER_PAGE: u64 = 256;
 const PAGE_BYTES: u64 = BYTES_PER_ROW * ROWS_PER_PAGE;
 const MOST_PAGES: usize = 64;
-
-/// An address split into its space prefix, offset and printed width, so rows can be computed here.
-#[derive(Clone, Debug, PartialEq)]
-struct Address {
-    space: String,
-    offset: u64,
-    digits: usize,
-}
-
-impl Address {
-    fn parse(text: &str) -> Option<Self> {
-        let split = text.rfind(':').map_or(0, |colon| colon + 1);
-        let (space, digits) = text.split_at(split);
-        Some(Self {
-            space: space.into(),
-            offset: u64::from_str_radix(digits, 16).ok()?,
-            digits: digits.len(),
-        })
-    }
-
-    fn plus(&self, bytes: u64) -> String {
-        format!(
-            "{}{:0width$x}",
-            self.space,
-            self.offset + bytes,
-            width = self.digits
-        )
-    }
-}
 
 pub struct HexPanel {
     session: Entity<Session>,
@@ -60,9 +34,14 @@ pub struct HexPanel {
     generation: usize,
 }
 
-dock_panel!(HexPanel, "bytes", |this, _cx| match &this.block {
-    Some((block, _)) => format!("Bytes: {}", block.name),
-    None => "Bytes".to_string(),
+dock_panel!(HexPanel, "bytes", |this, cx| {
+    let title = View::Bytes.title(Style::of(cx));
+    match &this.block {
+        Some((block, _)) if Style::of(cx) == Style::Standard => {
+            format!("{title}: {}", block.name)
+        }
+        _ => title.to_string(),
+    }
 });
 
 impl RowView for HexPanel {
@@ -192,6 +171,7 @@ impl HexPanel {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let colors = Palette::get();
+        let look = self.session.read(cx).look(cx);
         let first = row as u64 * BYTES_PER_ROW;
         let offsets = first..(first + BYTES_PER_ROW).min(block.size);
         let mut text = String::new();
@@ -216,7 +196,11 @@ impl HexPanel {
                     .when(cursor == Some(offset), |cell| {
                         cell.bg(colors.same_name).text_color(colors.function)
                     })
-                    .child(byte.map_or("??".into(), |byte| format!("{byte:02x}")))
+                    .child(match (byte, look.style) {
+                        (None, _) => "??".to_string(),
+                        (Some(byte), Style::Standard) => format!("{byte:02x}"),
+                        (Some(byte), Style::Ida) => format!("{byte:02X}"),
+                    })
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _: &MouseDownEvent, window, cx| {
@@ -237,7 +221,7 @@ impl HexPanel {
                     .w(px(150.))
                     .flex_none()
                     .text_color(colors.address)
-                    .child(start.plus(first)),
+                    .child(look.address(&start.plus(first))),
             )
             .child(
                 h_flex()
@@ -294,15 +278,6 @@ impl Render for HexPanel {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn addresses_keep_their_space_and_width() {
-        let plain = Address::parse("00401000").unwrap();
-        assert_eq!(plain.plus(0x20), "00401020");
-        let overlay = Address::parse("ov::0ff0").unwrap();
-        assert_eq!(overlay.plus(0x10), "ov::1000");
-        assert_eq!(Address::parse("not an address"), None);
-    }
 
     #[test]
     fn decodes_hex() {

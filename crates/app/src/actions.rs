@@ -1,4 +1,6 @@
-use gpui::{Action, App, KeyBinding, actions};
+use gpui::{Action, App, Global, KeyBinding, actions};
+
+use crate::{panels::TableKind, settings::Style, views::View};
 
 actions!(
     rustghidra,
@@ -28,6 +30,9 @@ actions!(
         NewScript,
         ShowReferences,
         ToggleGraph,
+        ToggleCode,
+        ShowCode,
+        SwitchStyle,
         CopyAddress,
         ToggleFold,
         FoldAll,
@@ -68,38 +73,108 @@ pub struct RunScript(pub String);
 #[action(namespace = rustghidra, no_json)]
 pub struct EditScript(pub String);
 
-pub fn bind_keys(cx: &mut App) {
-    let anywhere = None;
-    let code = Some("Listing || Graph || Decompiler");
-    let assembly = Some("Listing || Graph");
-    let listing = Some("Listing");
-    let decompiler = Some("Decompiler");
-    cx.bind_keys([
-        KeyBinding::new("ctrl-n", NewProject, anywhere),
-        KeyBinding::new("ctrl-o", OpenProject, anywhere),
-        KeyBinding::new("ctrl-i", ImportFile, anywhere),
-        KeyBinding::new("ctrl-s", Save, anywhere),
-        KeyBinding::new("ctrl-g", GoTo, anywhere),
-        KeyBinding::new("alt-left", GoBack, anywhere),
-        KeyBinding::new("alt-right", GoForward, anywhere),
-        KeyBinding::new("ctrl-z", Undo, code),
-        KeyBinding::new("ctrl-y", Redo, code),
-        KeyBinding::new("ctrl-shift-z", Redo, code),
-        KeyBinding::new("g", GoTo, code),
-        KeyBinding::new("l", Rename, code),
-        KeyBinding::new("y", SetType, code),
-        KeyBinding::new("x", ShowReferences, code),
-        KeyBinding::new("space", ToggleGraph, assembly),
-        KeyBinding::new(";", EditComment, assembly),
-        KeyBinding::new("p", PatchCode, assembly),
-        KeyBinding::new("shift-p", PatchBytes, assembly),
-        KeyBinding::new("a", Analyze, assembly),
-        KeyBinding::new("s", SplitVariable, decompiler),
-        KeyBinding::new("f", ToggleFold, decompiler),
-        KeyBinding::new("shift-f", FoldAll, decompiler),
-        KeyBinding::new("up", CursorUp, listing),
-        KeyBinding::new("down", CursorDown, listing),
-        KeyBinding::new("pageup", PageUp, listing),
-        KeyBinding::new("pagedown", PageDown, listing),
+/// Brings a view to the front.
+#[derive(Action, Clone, PartialEq)]
+#[action(namespace = rustghidra, no_json)]
+pub struct Show(pub View);
+
+/// The keys that belong to the user interface library, which every style has.
+struct LibraryKeys(Vec<KeyBinding>);
+
+impl Global for LibraryKeys {}
+
+/// Makes the keys of a style the ones that count.
+pub fn bind_keys(style: Style, cx: &mut App) {
+    if !cx.has_global::<LibraryKeys>() {
+        let keys = cx.key_bindings().borrow().bindings().cloned().collect();
+        cx.set_global(LibraryKeys(keys));
+    }
+    let library = cx.global::<LibraryKeys>().0.clone();
+    cx.clear_key_bindings();
+    cx.bind_keys(library);
+    cx.bind_keys(match style {
+        Style::Standard => standard_keys(),
+        Style::Ida => ida_keys(),
+    });
+}
+
+const ANYWHERE: Option<&str> = None;
+const CODE: Option<&str> = Some("Listing || Graph || Decompiler");
+const ASSEMBLY: Option<&str> = Some("Listing || Graph");
+const LISTING: Option<&str> = Some("Listing");
+const DECOMPILER: Option<&str> = Some("Decompiler");
+
+fn standard_keys() -> Vec<KeyBinding> {
+    let mut keys = common_keys();
+    keys.extend([
+        KeyBinding::new("ctrl-s", Save, ANYWHERE),
+        KeyBinding::new("alt-left", GoBack, ANYWHERE),
+        KeyBinding::new("alt-right", GoForward, ANYWHERE),
+        KeyBinding::new("l", Rename, CODE),
+        KeyBinding::new("p", PatchCode, ASSEMBLY),
+        KeyBinding::new("shift-p", PatchBytes, ASSEMBLY),
+        KeyBinding::new("a", Analyze, ASSEMBLY),
+        KeyBinding::new("s", SplitVariable, DECOMPILER),
     ]);
+    keys
+}
+
+/// The same in every style.
+fn common_keys() -> Vec<KeyBinding> {
+    vec![
+        KeyBinding::new("ctrl-n", NewProject, ANYWHERE),
+        KeyBinding::new("ctrl-o", OpenProject, ANYWHERE),
+        KeyBinding::new("ctrl-i", ImportFile, ANYWHERE),
+        KeyBinding::new("ctrl-g", GoTo, ANYWHERE),
+        KeyBinding::new("ctrl-z", Undo, CODE),
+        KeyBinding::new("ctrl-y", Redo, CODE),
+        KeyBinding::new("ctrl-shift-z", Redo, CODE),
+        KeyBinding::new("g", GoTo, CODE),
+        KeyBinding::new("y", SetType, CODE),
+        KeyBinding::new("x", ShowReferences, CODE),
+        KeyBinding::new("space", ToggleGraph, ASSEMBLY),
+        KeyBinding::new(";", EditComment, ASSEMBLY),
+        KeyBinding::new("f", ToggleFold, DECOMPILER),
+        KeyBinding::new("shift-f", FoldAll, DECOMPILER),
+        KeyBinding::new("up", CursorUp, LISTING),
+        KeyBinding::new("down", CursorDown, LISTING),
+        KeyBinding::new("pageup", PageUp, LISTING),
+        KeyBinding::new("pagedown", PageDown, LISTING),
+    ]
+}
+
+/// Menus show the last key of an action, so the best known one comes last.
+fn ida_keys() -> Vec<KeyBinding> {
+    let show = |key, view| KeyBinding::new(key, Show(view), ANYWHERE);
+    let mut keys = common_keys();
+    keys.extend([
+        KeyBinding::new("ctrl-w", Save, ANYWHERE),
+        KeyBinding::new("escape", GoBack, CODE),
+        KeyBinding::new("ctrl-enter", GoForward, CODE),
+        KeyBinding::new("n", Rename, CODE),
+        KeyBinding::new("ctrl-x", ShowReferences, CODE),
+        KeyBinding::new("x", ShowReferences, CODE),
+        KeyBinding::new("/", EditComment, CODE),
+        KeyBinding::new("shift-;", EditComment, ASSEMBLY),
+        KeyBinding::new(":", EditComment, ASSEMBLY),
+        KeyBinding::new(";", EditComment, ASSEMBLY),
+        KeyBinding::new("tab", ToggleCode, CODE),
+        KeyBinding::new("ctrl-alt-k", PatchCode, ASSEMBLY),
+        KeyBinding::new("f2", PatchBytes, ASSEMBLY),
+        KeyBinding::new("shift-s", SplitVariable, DECOMPILER),
+        KeyBinding::new("shift-f2", NewScript, ANYWHERE),
+        KeyBinding::new("insert", NewType, CODE),
+        show("f5", View::Decompiler),
+        show("shift-f9", View::Table(TableKind::Types)),
+        show("shift-f1", View::Table(TableKind::Types)),
+        show("shift-f3", View::Table(TableKind::Functions)),
+        show("shift-f4", View::Table(TableKind::Symbols)),
+        show("shift-f7", View::Table(TableKind::Segments)),
+        show("shift-f12", View::Table(TableKind::Strings)),
+        show("ctrl-p", View::Table(TableKind::Functions)),
+        show("ctrl-l", View::Table(TableKind::Symbols)),
+        show("ctrl-s", View::Table(TableKind::Segments)),
+        show("ctrl-e", View::Table(TableKind::Exports)),
+    ]);
+    keys
 }

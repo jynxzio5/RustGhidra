@@ -353,7 +353,7 @@ class Decompiling {
 				return null;
 			}
 			if (decompiler == null) {
-				decompiler = open(work.program, false);
+				decompiler = open(work.program, false, new DecompileOptions());
 			}
 			long start = System.nanoTime();
 			Result result = null;
@@ -389,9 +389,10 @@ class Decompiling {
 		}
 	}
 
-	static Decompiler open(Program program, boolean syntaxTree) throws BridgeException {
+	static Decompiler open(Program program, boolean syntaxTree, DecompileOptions options)
+			throws BridgeException {
 		Decompiler decompiler = new Decompiler();
-		decompiler.setOptions(new DecompileOptions());
+		decompiler.setOptions(options);
 		decompiler.toggleCCode(true);
 		decompiler.toggleSyntaxTree(syntaxTree);
 		decompiler.setSimplificationStyle("decompile");

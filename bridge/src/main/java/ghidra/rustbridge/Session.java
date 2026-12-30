@@ -24,6 +24,7 @@ import db.DBChangeSet;
 import ghidra.app.cmd.comments.SetCommentCmd;
 import ghidra.app.cmd.function.SetFunctionNameCmd;
 import ghidra.app.cmd.label.AddLabelCmd;
+import ghidra.app.cmd.label.DeleteLabelCmd;
 import ghidra.app.cmd.label.RenameLabelCmd;
 import ghidra.app.decompiler.*;
 import ghidra.app.decompiler.component.DecompilerUtils;
@@ -33,6 +34,7 @@ import ghidra.app.util.importer.ProgramLoader;
 import ghidra.app.util.opinion.*;
 import ghidra.framework.Application;
 import ghidra.framework.cmd.Command;
+import ghidra.framework.cmd.CompoundCmd;
 import ghidra.framework.model.*;
 import ghidra.framework.options.OptionType;
 import ghidra.framework.options.Options;
@@ -60,6 +62,8 @@ class Session {
 	private static final int MAX_BYTES_PER_REQUEST = 1 << 16;
 	private static final int MAX_BYTES_PER_ROW = 8;
 	private static final int DEFAULT_LIMIT = 200_000;
+	/** How many places to look at in one part of the overview, until something is there. */
+	private static final int LOOKS = 4;
 
 	/**
 	 * How long the analysis looks for switches in one function. When it gives up, code is missing
@@ -91,6 +95,7 @@ class Session {
 	/** The state of the program that was put on disk last, while saveOnExit is set. */
 	private volatile long keptModification;
 	private volatile boolean analyzing;
+	private volatile Style style = Style.GHIDRA;
 
 	// Used only on the query lane.
 	private volatile ListingIndex index;
@@ -101,7 +106,12 @@ class Session {
 	private Decompiler decompiler;
 	private Program decompilerProgram;
 	private long decompilerModification;
+	private Style decompilerStyle;
 	private DecompileResults lastResults;
+	/** How these are written, or null if they are written Ghidra's way. */
+	private IdaCode lastCode;
+	/** The numbers that variables have in this style, by function. */
+	private final Map<Address, List<Integer>> variableNumbers = new HashMap<>();
 	private long lastModification;
 	/** The functions that were shown last, the newest at the end. */
 	private final Map<Address, Shown> shown = new LinkedHashMap<>(16, 0.75f, true);
@@ -114,6 +124,7 @@ class Session {
 	Map<String, Route> routes() {
 		Map<String, Route> r = new HashMap<>();
 		r.put("engine.info", query((p, m) -> engineInfo()));
+		r.put("style.set", query((p, m) -> setStyle(p)));
 		r.put("project.create", job((p, m) -> createProject(p)));
 		r.put("project.open", job((p, m) -> openProject(p)));
 		r.put("project.close", job(this::closeProject));
@@ -136,6 +147,10 @@ class Session {
 		r.put("functions", query((p, m) -> functions(p)));
 		r.put("symbols", query((p, m) -> symbols(p)));
 		r.put("strings", query((p, m) -> strings(p)));
+		r.put("segments", query((p, m) -> segments(p)));
+		r.put("imports", query((p, m) -> imports(p)));
+		r.put("exports", query((p, m) -> exports(p)));
+		r.put("overview", query(this::overview));
 		r.put("xrefs", query((p, m) -> xrefs(p)));
 		r.put("bytes", query((p, m) -> bytes(p)));
 		r.put("data.at", query((p, m) -> dataAt(p)));
@@ -171,6 +186,20 @@ class Session {
 		o.addProperty("java", System.getProperty("java.version"));
 		o.addProperty("protocol", 1);
 		return o;
+	}
+
+	/** Chooses how names, types and code are written from now on. The program does not change. */
+	private JsonElement setStyle(JsonObject p) throws BridgeException {
+		style = switch (string(p, "style")) {
+			case "ghidra" -> Style.GHIDRA;
+			case "ida" -> Style.IDA;
+			default -> throw new BridgeException("bad_request", "There is no such style");
+		};
+		return JsonNull.INSTANCE;
+	}
+
+	Style style() {
+		return style;
 	}
 
 	//==============================================================================================
@@ -662,7 +691,7 @@ class Session {
 		int end = Math.min(current.size(), start + count);
 		JsonArray rows = new JsonArray();
 		for (int row = start; row < end; row++) {
-			rows.add(renderRow(indexProgram, current, row));
+			rows.add(renderRow(indexProgram, current, row, style));
 		}
 		JsonObject o = new JsonObject();
 		o.addProperty("generation", generation);
@@ -671,7 +700,8 @@ class Session {
 		return o;
 	}
 
-	private static JsonObject renderRow(Program program, ListingIndex index, int row) {
+	private static JsonObject renderRow(Program program, ListingIndex index, int row,
+			Style style) {
 		Address address = index.address(row);
 		Listing listing = program.getListing();
 		JsonObject o = new JsonObject();
@@ -689,18 +719,19 @@ class Session {
 			}
 			case FUNCTION -> {
 				Function function = program.getFunctionManager().getFunctionAt(address);
-				o.addProperty("text", function == null ? "" : function.getName(true));
-				o.addProperty("detail",
-					function == null ? "" : function.getPrototypeString(false, true));
+				o.addProperty("text", function == null ? "" : style.name(function));
+				o.addProperty("detail", function == null ? ""
+						: style == Style.GHIDRA ? function.getPrototypeString(false, true)
+								: style.signature(function));
 				o.addProperty("xrefs", program.getReferenceManager().getReferenceCountTo(address));
 			}
 			case PRE_COMMENT -> o.addProperty("text", listing.getComment(CommentType.PRE, address));
 			case LABEL -> {
 				Symbol symbol = program.getSymbolTable().getPrimarySymbol(address);
-				o.addProperty("text", symbol == null ? "" : symbol.getName(true));
+				o.addProperty("text", symbol == null ? "" : style.name(symbol));
 				o.addProperty("xrefs", program.getReferenceManager().getReferenceCountTo(address));
 			}
-			case UNIT -> renderUnit(program, address, o);
+			case UNIT -> renderUnit(program, address, o, style);
 			case UNDEFINED -> {
 				o.addProperty("bytes",
 					hex(program, address, (int) Math.min(index.length(row),
@@ -708,10 +739,13 @@ class Session {
 				o.addProperty("comment", listing.getComment(CommentType.EOL, address));
 			}
 		}
+		if (index.kind(row) != ListingIndex.Kind.BLOCK) {
+			style.addTo(o, program, address);
+		}
 		return o;
 	}
 
-	static void renderUnit(Program program, Address address, JsonObject o) {
+	static void renderUnit(Program program, Address address, JsonObject o, Style style) {
 		CodeUnit unit = program.getListing().getCodeUnitAt(address);
 		if (unit == null) {
 			// Analysis can replace a unit between indexing and drawing.
@@ -725,17 +759,15 @@ class Session {
 		JsonArray operands = new JsonArray();
 		if (unit instanceof Data data) {
 			o.addProperty("code", false);
-			o.addProperty("mnemonic", data.getMnemonicString());
+			o.addProperty("mnemonic", style.mnemonic(data));
 			Reference reference = data.getPrimaryReference(0);
-			operands.add(operand(program,
-				CodeUnitFormat.DEFAULT.getDataValueRepresentationString(data), reference));
+			operands.add(operand(program, style.value(data), reference));
 		}
 		else {
 			o.addProperty("code", true);
-			o.addProperty("mnemonic", CodeUnitFormat.DEFAULT.getMnemonicRepresentation(unit));
+			o.addProperty("mnemonic", style.mnemonic(unit));
 			for (int i = 0; i < unit.getNumOperands(); i++) {
-				operands.add(operand(program,
-					CodeUnitFormat.DEFAULT.getOperandRepresentationString(unit, i),
+				operands.add(operand(program, style.operand((Instruction) unit, i),
 					unit.getPrimaryReference(i)));
 			}
 		}
@@ -774,7 +806,7 @@ class Session {
 		JsonArray rows = new JsonArray();
 		for (int row = start; row >= 0 && row < current.size() &&
 			current.address(row).equals(address); row++) {
-			rows.add(renderRow(indexProgram, current, row));
+			rows.add(renderRow(indexProgram, current, row, style));
 		}
 		JsonObject o = new JsonObject();
 		o.addProperty("generation", generation);
@@ -818,6 +850,9 @@ class Session {
 		}
 		Address address = external != null ? placeOf(current, external)
 				: current.getAddressFactory().getAddress(text);
+		if (address == null) {
+			address = IdaNames.find(current, text);
+		}
 		if (address == null) {
 			address = SymbolUtilities.parseDynamicName(current.getAddressFactory(), text);
 		}
@@ -901,7 +936,7 @@ class Session {
 		if (function == null) {
 			throw new BridgeException("no_function", "The cursor is not in a function");
 		}
-		return FunctionGraph.of(current, function, monitor);
+		return FunctionGraph.of(current, function, style, monitor);
 	}
 
 	private JsonElement functionAt(JsonObject p) throws BridgeException {
@@ -913,18 +948,22 @@ class Session {
 		}
 		JsonObject o = new JsonObject();
 		o.addProperty("address", function.getEntryPoint().toString());
-		o.addProperty("name", function.getName(true));
+		o.addProperty("name", style.name(function));
 		o.addProperty("size", function.getBody().getNumAddresses());
 		return o;
 	}
 
 	private JsonElement functions(JsonObject p) throws BridgeException {
 		Rows rows = new Rows(p);
-		for (Function function : requireProgram().getFunctionManager().getFunctions(true)) {
+		Program current = requireProgram();
+		Style style = this.style;
+		for (Function function : current.getFunctionManager().getFunctions(true)) {
 			JsonObject o = new JsonObject();
 			o.addProperty("address", function.getEntryPoint().toString());
-			o.addProperty("name", function.getName(true));
-			o.addProperty("signature", function.getPrototypeString(false, false));
+			o.addProperty("name", style.name(function));
+			o.addProperty("signature", style.signature(function));
+			MemoryBlock block = current.getMemory().getBlock(function.getEntryPoint());
+			o.addProperty("segment", block == null ? "" : block.getName());
 			o.addProperty("size", function.getBody().getNumAddresses());
 			o.addProperty("thunk", function.isThunk());
 			if (!rows.add(o)) {
@@ -945,7 +984,7 @@ class Session {
 				continue;
 			}
 			JsonObject o = new JsonObject();
-			o.addProperty("name", symbol.getName());
+			o.addProperty("name", style.label(symbol));
 			o.addProperty("namespace", symbol.getParentNamespace().getName(true));
 			o.addProperty("address", symbol.getAddress().toString());
 			o.addProperty("type", type.toString());
@@ -975,6 +1014,150 @@ class Session {
 		return rows.toJson();
 	}
 
+	/** The parts of memory, with the first address after each. */
+	private JsonElement segments(JsonObject p) throws BridgeException {
+		Rows rows = new Rows(p);
+		for (MemoryBlock block : requireProgram().getMemory().getBlocks()) {
+			JsonObject o = new JsonObject();
+			o.addProperty("name", block.getName());
+			o.addProperty("start", block.getStart().toString());
+			o.addProperty("end", block.getEnd().toString());
+			o.addProperty("size", block.getSize());
+			o.addProperty("access", (block.isRead() ? "R" : "-") + (block.isWrite() ? "W" : "-") +
+				(block.isExecute() ? "X" : "-"));
+			o.addProperty("class", block.isExecute() ? "CODE" : block.isInitialized() ? "DATA" : "BSS");
+			o.addProperty("comment", block.getComment());
+			if (!rows.add(o)) {
+				break;
+			}
+		}
+		return rows.toJson();
+	}
+
+	/** What the program takes from others, with the place that holds the address of each. */
+	private JsonElement imports(JsonObject p) throws BridgeException {
+		Program current = requireProgram();
+		ExternalManager externals = current.getExternalManager();
+		Rows rows = new Rows(p);
+		for (Symbol symbol : current.getSymbolTable().getExternalSymbols()) {
+			ExternalLocation location = externals.getExternalLocation(symbol);
+			if (location == null) {
+				continue;
+			}
+			Address place = IdaNames.pointerTo(current, symbol.getAddress());
+			if (place == null) {
+				place = placeOf(current, symbol.getAddress());
+			}
+			String original = location.getOriginalImportedName();
+			int ordinal = SymbolUtilities.getOrdinalValue(original == null ? symbol.getName() : original);
+			JsonObject o = new JsonObject();
+			o.addProperty("address", (place == null ? symbol.getAddress() : place).toString());
+			o.addProperty("name", symbol.getName());
+			o.addProperty("library", location.getLibraryName());
+			o.addProperty("ordinal", ordinal < 0 ? null : ordinal);
+			if (!rows.add(o)) {
+				break;
+			}
+		}
+		return rows.toJson();
+	}
+
+	/** What others can take from the program. One place can have several names. */
+	private JsonElement exports(JsonObject p) throws BridgeException {
+		Program current = requireProgram();
+		Rows rows = new Rows(p);
+		for (Address address : current.getSymbolTable().getExternalEntryPointIterator()) {
+			Integer ordinal = null;
+			List<Symbol> names = new ArrayList<>();
+			for (Symbol symbol : current.getSymbolTable().getSymbols(address)) {
+				int number = SymbolUtilities.getOrdinalValue(symbol.getName());
+				if (number >= 0) {
+					ordinal = number;
+				}
+				else if (!symbol.isDynamic()) {
+					names.add(symbol);
+				}
+			}
+			if (names.isEmpty()) {
+				names.add(current.getSymbolTable().getPrimarySymbol(address));
+			}
+			for (Symbol symbol : names) {
+				JsonObject o = new JsonObject();
+				o.addProperty("address", address.toString());
+				o.addProperty("name", symbol == null ? address.toString() : style.name(symbol));
+				o.addProperty("ordinal", ordinal);
+				if (!rows.add(o)) {
+					return rows.toJson();
+				}
+			}
+		}
+		return rows.toJson();
+	}
+
+	/**
+	 * Says for places all over the program what is there, for a picture of the whole. A block that is
+	 * a hundred times as large as another gets ten times as much of it, or else the code of a packed
+	 * program could not be seen.
+	 */
+	private JsonElement overview(JsonObject p, TaskMonitor monitor) throws Exception {
+		Program current = requireProgram();
+		int count = Math.clamp(p.get("count").getAsLong(), 1, 4096);
+		List<MemoryBlock> blocks = Arrays.stream(current.getMemory().getBlocks())
+				.filter(block -> block.isLoaded() && block.isInitialized())
+				.toList();
+		double all = blocks.stream().mapToDouble(block -> Math.sqrt(block.getSize())).sum();
+		JsonArray parts = new JsonArray();
+		double before = 0;
+		for (MemoryBlock block : blocks) {
+			long length = block.getSize();
+			double width = Math.sqrt(length) / all;
+			// Every block gets a part of its own, however small it is.
+			int share = (int) Math.min(length, Math.max(1, Math.round(count * width)));
+			for (int i = 0; i < share; i++) {
+				monitor.checkCancelled();
+				long from = (long) ((double) length * i / share);
+				long to = Math.max(from + 1, (long) ((double) length * (i + 1) / share));
+				String kind = "unknown";
+				for (int look = 0; look < LOOKS && kind.equals("unknown"); look++) {
+					kind = kindOf(current, block.getStart().add(from + (to - from) * look / LOOKS));
+				}
+				if (kind.equals("unknown")) {
+					kind = kindIn(current, new AddressSet(block.getStart().add(from),
+						block.getStart().add(to - 1)));
+				}
+				JsonObject o = new JsonObject();
+				o.addProperty("address", block.getStart().add(from).toString());
+				o.addProperty("kind", kind);
+				o.addProperty("start", before + width * i / share);
+				parts.add(o);
+			}
+			before += width;
+		}
+		return parts;
+	}
+
+	/** Finds what is too small to be seen by looking here and there. */
+	private static String kindIn(Program program, AddressSetView part) {
+		if (program.getFunctionManager().getFunctions(part, true).hasNext()) {
+			return "function";
+		}
+		if (program.getListing().getInstructions(part, true).hasNext()) {
+			return "code";
+		}
+		DataIterator data = program.getListing().getDefinedData(part, true);
+		return !data.hasNext() ? "unknown" : data.next().hasStringValue() ? "text" : "data";
+	}
+
+	private static String kindOf(Program program, Address address) {
+		CodeUnit unit = program.getListing().getCodeUnitContaining(address);
+		if (unit instanceof Instruction) {
+			return program.getFunctionManager().getFunctionContaining(address) == null ? "code"
+					: "function";
+		}
+		return unit instanceof Data data && data.isDefined() ? data.hasStringValue() ? "text" : "data"
+				: "unknown";
+	}
+
 	private JsonElement xrefs(JsonObject p) throws BridgeException {
 		Program current = requireProgram();
 		Address address = address(current, string(p, "address"));
@@ -986,9 +1169,8 @@ class Session {
 			JsonObject o = new JsonObject();
 			o.addProperty("from", from.toString());
 			o.addProperty("type", reference.getReferenceType().getName());
-			o.addProperty("function", function == null ? null : function.getName(true));
-			o.addProperty("text", unit == null ? null
-					: CodeUnitFormat.DEFAULT.getRepresentationString(unit));
+			o.addProperty("function", function == null ? null : style.name(function));
+			o.addProperty("text", unit == null ? null : style.line(unit));
 			if (!rows.add(o)) {
 				break;
 			}
@@ -1020,7 +1202,8 @@ class Session {
 		Symbol symbol = data.getPrimarySymbol();
 		JsonObject o = new JsonObject();
 		o.addProperty("address", data.getMinAddress().toString());
-		o.addProperty("name", symbol == null ? data.getMinAddress().toString() : symbol.getName());
+		o.addProperty("name",
+			symbol == null ? data.getMinAddress().toString() : style.label(symbol));
 		o.addProperty("length", data.getLength());
 		return o;
 	}
@@ -1117,14 +1300,20 @@ class Session {
 	/** A function that was shown, and what its code depends on. */
 	private record Shown(DecompileResults results, Answers answers) {}
 
-	private void forgetOtherPrograms(Program current) {
-		if (decompilerProgram != current) {
+	/** Starts over for another program, and for code that is written in another way. */
+	private void forgetOthers(Program current, Style wanted) {
+		if (decompilerProgram != current || decompilerStyle != wanted) {
 			if (decompiler != null) {
 				decompiler.dispose();
 			}
 			decompiler = null;
+			if (decompilerProgram != current) {
+				variableNumbers.clear();
+			}
 			decompilerProgram = current;
+			decompilerStyle = wanted;
 			lastResults = null;
+			lastCode = null;
 			shown.clear();
 			questions = null;
 		}
@@ -1132,7 +1321,7 @@ class Session {
 
 	private Decompiler decompilerFor(Program current) throws BridgeException {
 		if (decompiler == null) {
-			decompiler = Decompiling.open(current, true);
+			decompiler = Decompiling.open(current, true, decompilerStyle.options());
 			decompilerModification = current.getModificationNumber();
 		}
 		else if (decompilerModification != current.getModificationNumber()) {
@@ -1155,12 +1344,18 @@ class Session {
 		if (function == null) {
 			throw new BridgeException("no_function", "No function at " + address);
 		}
-		forgetOtherPrograms(current);
+		Style style = this.style;
+		forgetOthers(current, style);
 		long modification = current.getModificationNumber();
 		DecompileResults results = shownBefore(current, function);
 		if (results == null) {
-			results = Decompiling.one(decompilerFor(current), function,
-				seconds(p, Decompiling.MOST_SECONDS), monitor);
+			try {
+				results = Decompiling.one(decompilerFor(current), function,
+					seconds(p, Decompiling.MOST_SECONDS), monitor);
+			}
+			catch (BridgeException e) {
+				throw new BridgeException(e.getKind(), style.text(current, e.getMessage()));
+			}
 		}
 		ClangTokenGroup markup = results.getCCodeMarkup();
 		if (markup == null) {
@@ -1170,6 +1365,7 @@ class Session {
 			keepShown(function, results, decompiler.answers());
 		}
 		lastResults = results;
+		lastCode = style.code(results, variableNumbers);
 		lastModification = modification;
 
 		JsonArray lines = new JsonArray();
@@ -1178,6 +1374,13 @@ class Session {
 			for (ClangToken token : line.getAllTokens()) {
 				tokens.add(renderToken(current, results.getHighFunction(), token));
 			}
+			String comment = lastCode == null ? null : lastCode.comment(lines.size());
+			if (comment != null) {
+				JsonObject o = new JsonObject();
+				o.addProperty("text", comment);
+				o.addProperty("color", "comment");
+				tokens.add(o);
+			}
 			JsonObject l = new JsonObject();
 			l.addProperty("indent", line.getIndentString().length());
 			l.add("tokens", tokens);
@@ -1185,9 +1388,9 @@ class Session {
 		}
 		JsonObject o = new JsonObject();
 		o.addProperty("address", function.getEntryPoint().toString());
-		o.addProperty("name", function.getName(true));
-		o.addProperty("signature", function.getPrototypeString(false, false));
-		o.addProperty("warning", results.getErrorMessage());
+		o.addProperty("name", style.name(function));
+		o.addProperty("signature", style.signature(function));
+		o.addProperty("warning", style.text(current, results.getErrorMessage()));
 		o.add("lines", lines);
 		return o;
 	}
@@ -1226,9 +1429,10 @@ class Session {
 		}
 	}
 
-	private static JsonObject renderToken(Program program, HighFunction high, ClangToken token) {
+	private JsonObject renderToken(Program program, HighFunction high, ClangToken token) {
+		IdaCode code = lastCode;
 		JsonObject o = new JsonObject();
-		o.addProperty("text", token.getText());
+		o.addProperty("text", code == null ? token.getText() : code.text(token));
 		o.addProperty("color", colorName(token.getSyntaxType()));
 		Address address = token.getMinAddress();
 		if (address != null) {
@@ -1253,12 +1457,13 @@ class Session {
 				}
 			}
 			else {
-				o.addProperty("variable", symbol.getName());
+				o.addProperty("variable",
+					code == null ? symbol.getName() : code.shown(symbol.getName()));
 				if (Splitting.isPossible(token)) {
 					o.addProperty("splits", true);
 				}
 				if (symbol.getDataType() != null) {
-					o.addProperty("variable_type", symbol.getDataType().getDisplayName());
+					o.addProperty("variable_type", decompilerStyle.exactType(symbol.getDataType()));
 				}
 			}
 		}
@@ -1312,8 +1517,11 @@ class Session {
 
 	private JsonElement renameSymbol(JsonObject p) throws BridgeException {
 		Program current = requireEditable();
-		Command<Program> command = renameCommand(current,
-			address(current, string(p, "address")), string(p, "name").trim());
+		Address address = address(current, string(p, "address"));
+		String name = string(p, "name").trim();
+		Command<Program> command = style == Style.IDA && IdaNames.isMadeFor(current, address, name)
+				? unnameCommand(current, address)
+				: renameCommand(current, address, name);
 		return apply(current, command.getName(), command);
 	}
 
@@ -1327,6 +1535,17 @@ class Session {
 			return new AddLabelCmd(address, name, SourceType.USER_DEFINED);
 		}
 		return new RenameLabelCmd(symbol, name, SourceType.USER_DEFINED);
+	}
+
+	/** Lets a place have the name again that it had before anyone gave it one. */
+	private static Command<Program> unnameCommand(Program program, Address address) {
+		if (program.getFunctionManager().getFunctionAt(address) != null) {
+			return new SetFunctionNameCmd(address, SymbolUtilities.getDefaultFunctionName(address),
+				SourceType.DEFAULT);
+		}
+		Symbol symbol = program.getSymbolTable().getPrimarySymbol(address);
+		return symbol == null || symbol.isDynamic() ? new CompoundCmd<>("Rename")
+				: new DeleteLabelCmd(address, symbol.getName(), symbol.getParentNamespace());
 	}
 
 	/**
@@ -1444,7 +1663,8 @@ class Session {
 			lastShown(current, address(current, string(p, "function")));
 		ClangToken token =
 			Splitting.at(results, p.get("line").getAsInt(), p.get("token").getAsInt());
-		if (token == null || !token.getText().equals(string(p, "text"))) {
+		if (token == null || !string(p, "text")
+				.equals(lastCode == null ? token.getText() : lastCode.text(token))) {
 			throw new BridgeException("stale", "Decompile the function again first");
 		}
 		return token;
@@ -1504,8 +1724,9 @@ class Session {
 	private JsonElement updateVariable(JsonObject p) throws Exception {
 		Program current = requireEditable();
 		Address entry = address(current, string(p, "function"));
-		String from = string(p, "variable");
 		DecompileResults results = lastShown(current, entry);
+		String shown = string(p, "variable");
+		String from = lastCode == null ? shown : lastCode.original(shown);
 		HighSymbol target = null;
 		Iterator<HighSymbol> symbols =
 			results.getHighFunction().getLocalSymbolMap().getSymbols();
@@ -1517,7 +1738,7 @@ class Session {
 			}
 		}
 		if (target == null) {
-			throw new BridgeException("not_found", "No variable named " + from);
+			throw new BridgeException("not_found", "No variable named " + shown);
 		}
 		String name = has(p, "name") ? string(p, "name").trim() : null;
 		DataType type = has(p, "type") ? TypeTools.parse(current, string(p, "type").trim()) : null;

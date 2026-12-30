@@ -124,7 +124,10 @@ class AgentTools {
 	// Finding things
 	//==============================================================================================
 
-	/** Accepts a name, a qualified name, a generated name such as FUN_00401000, or an address. */
+	/**
+	 * Accepts a name, a qualified name, a generated name such as FUN_00401000 or sub_401000, or an
+	 * address.
+	 */
 	private static Address resolve(Program program, String text) throws BridgeException {
 		String name = text.trim();
 		Set<Address> inMemory = new LinkedHashSet<>();
@@ -149,7 +152,10 @@ class AgentTools {
 		if (external != null) {
 			return external;
 		}
-		Address address = SymbolUtilities.parseDynamicName(program.getAddressFactory(), name);
+		Address address = IdaNames.find(program, name);
+		if (address == null) {
+			address = SymbolUtilities.parseDynamicName(program.getAddressFactory(), name);
+		}
 		if (address == null) {
 			address = program.getAddressFactory().getAddress(name.replaceFirst("^0[xX]", ""));
 		}
@@ -333,11 +339,13 @@ class AgentTools {
 	private JsonElement functions(JsonObject p) throws BridgeException {
 		Program program = session.requireProgram();
 		Pattern filter = has(p, "filter") ? pattern(p, "filter") : null;
+		boolean ida = filter != null && IdaNames.isMeantBy(filter.pattern());
 		boolean unnamed = has(p, "unnamed") && p.get("unnamed").getAsBoolean();
 		List<SizedFunction> matches = new ArrayList<>();
 		for (Function function : program.getFunctionManager().getFunctions(true)) {
 			if (unnamed && function.getSymbol().getSource() != SourceType.DEFAULT ||
-				filter != null && !filter.matcher(function.getName(true)).find()) {
+				filter != null && !filter.matcher(function.getName(true)).find() &&
+					!(ida && filter.matcher(IdaNames.of(function)).find())) {
 				continue;
 			}
 			matches.add(sized(program, function));
@@ -475,13 +483,15 @@ class AgentTools {
 
 	private static void searchNames(Program program, Pattern pattern, Hits hits,
 			TaskMonitor monitor) throws Exception {
-		SymbolIterator symbols = program.getSymbolTable().getAllSymbols(false);
+		boolean ida = IdaNames.isMeantBy(pattern.pattern());
+		SymbolIterator symbols = program.getSymbolTable().getAllSymbols(ida);
 		while (symbols.hasNext()) {
 			monitor.checkCancelled();
 			Symbol symbol = symbols.next();
 			SymbolType type = symbol.getSymbolType();
 			if (type == SymbolType.PARAMETER || type == SymbolType.LOCAL_VAR ||
-				!pattern.matcher(symbol.getName(true)).find()) {
+				!pattern.matcher(symbol.getName(true)).find() &&
+					!(ida && pattern.matcher(IdaNames.of(symbol)).find())) {
 				continue;
 			}
 			if (hits.wantsMore()) {
@@ -536,13 +546,20 @@ class AgentTools {
 
 	private static void searchInstructions(Program program, Pattern pattern, Hits hits,
 			TaskMonitor monitor) throws Exception {
+		boolean ida = IdaNames.isMeantBy(pattern.pattern());
 		for (Instruction instruction : program.getListing().getInstructions(true)) {
 			monitor.checkCancelled();
 			String text = CodeUnitFormat.DEFAULT.getRepresentationString(instruction);
-			if (pattern.matcher(text).find() && hits.wantsMore()) {
+			if (matches(program, pattern, text, ida) && hits.wantsMore()) {
 				hits.rows.add(hit(program, instruction.getMinAddress(), text));
 			}
 		}
+	}
+
+	/** Someone who writes sub_401000 means what is called FUN_00401000 in a text. */
+	private static boolean matches(Program program, Pattern pattern, String text, boolean ida) {
+		return pattern.matcher(text).find() ||
+			ida && pattern.matcher(IdaNames.in(program, text)).find();
 	}
 
 	private static List<Function> functionsWithCode(Program program) {
@@ -560,6 +577,7 @@ class AgentTools {
 		List<Function> functions = functionsWithCode(program);
 		Map<Address, Decompiling.Result> results = decompiling.all(program, functions,
 			DECOMPILE_SECONDS, false, monitor);
+		boolean ida = IdaNames.isMeantBy(pattern.pattern());
 		int waiting = 0;
 		JsonArray failed = new JsonArray();
 		for (Function function : functions) {
@@ -575,7 +593,7 @@ class AgentTools {
 			int number = 0;
 			for (String line : result.code().split("\n")) {
 				number++;
-				if (pattern.matcher(line).find() && hits.wantsMore()) {
+				if (matches(program, pattern, line, ida) && hits.wantsMore()) {
 					JsonObject o = hit(program, function.getEntryPoint(), line.strip());
 					o.addProperty("line", number);
 					hits.rows.add(o);

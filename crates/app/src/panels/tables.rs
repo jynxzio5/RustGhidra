@@ -1,6 +1,8 @@
 use std::cmp::Ordering;
 
-use engine::{DataType, DefinedString, Function, Patch, Rows, Script, Symbol, Xref};
+use engine::{
+    DataType, DefinedString, Export, Function, Import, Patch, Rows, Script, Segment, Symbol, Xref,
+};
 use gpui::{
     Action, AnyElement, App, AppContext, Context, Entity, FocusHandle, InteractiveElement,
     IntoElement, ParentElement, Render, SharedString, Styled, Task, Window, div, px,
@@ -18,78 +20,111 @@ use super::{dock_panel, empty, listing::mono};
 use crate::{
     actions::{
         DeleteType, EditScript, EditType, NewScript, NewType, RevertPatch, RunScript,
-        SavePatchedFile,
+        SavePatchedFile, ShowCode,
     },
+    address::{Address, Look},
+    names::Word,
     session::{Session, SessionEvent},
+    settings::{Settings, Style},
+    views::View,
 };
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TableKind {
     Functions,
     Symbols,
     Types,
     Strings,
+    Segments,
+    Imports,
+    Exports,
     References,
     Patches,
     Scripts,
 }
 
 impl TableKind {
-    fn title(self) -> &'static str {
-        match self {
-            Self::Functions => "Functions",
-            Self::Symbols => "Symbols",
-            Self::Types => "Types",
-            Self::Strings => "Strings",
-            Self::References => "References",
-            Self::Patches => "Patches",
-            Self::Scripts => "Scripts",
-        }
-    }
-
-    /// Column names and widths. The first column whose name is "Address" is where a row leads.
-    fn columns(self) -> &'static [(&'static str, f32)] {
-        match self {
-            Self::Functions => &[
+    /// Column names and widths. The rows below have their cells in this order.
+    fn columns(self, style: Style) -> &'static [(&'static str, f32)] {
+        match (self, style) {
+            (Self::Functions, Style::Standard) => &[
                 ("Name", 220.),
                 ("Address", 130.),
                 ("Size", 70.),
                 ("Signature", 420.),
             ],
-            Self::Symbols => &[
-                ("Name", 260.),
-                ("Address", 130.),
+            (Self::Functions, Style::Ida) => &[
+                ("Function name", 200.),
+                ("Segment", 75.),
+                ("Start", 150.),
+                ("Length", 75.),
+                ("Prototype", 520.),
+            ],
+            (Self::Symbols, _) => &[
+                ("Name", 300.),
+                ("Address", 150.),
                 ("Type", 100.),
                 ("Namespace", 180.),
                 ("Source", 110.),
             ],
-            Self::Types => &[
+            (Self::Types, _) => &[
                 ("Name", 190.),
                 ("Kind", 75.),
                 ("Size", 60.),
                 ("Category", 220.),
             ],
-            Self::Strings => &[
+            (Self::Strings, Style::Standard) => &[
                 ("Address", 130.),
                 ("Value", 520.),
                 ("Length", 70.),
                 ("Type", 120.),
             ],
-            Self::References => &[
+            (Self::Strings, Style::Ida) => &[
+                ("Address", 150.),
+                ("Length", 75.),
+                ("Type", 120.),
+                ("String", 620.),
+            ],
+            (Self::Segments, _) => &[
+                ("Name", 130.),
+                ("Start", 150.),
+                ("End", 150.),
+                ("Size", 100.),
+                ("R", 40.),
+                ("W", 40.),
+                ("X", 40.),
+                ("Class", 70.),
+                ("Comment", 300.),
+            ],
+            (Self::Imports, _) => &[
+                ("Address", 150.),
+                ("Ordinal", 75.),
+                ("Name", 380.),
+                ("Library", 220.),
+            ],
+            (Self::Exports, _) => &[("Name", 420.), ("Address", 150.), ("Ordinal", 75.)],
+            (Self::References, Style::Standard) => &[
                 ("Address", 130.),
                 ("Function", 220.),
                 ("Type", 170.),
                 ("Instruction", 420.),
             ],
-            Self::Patches => &[
-                ("Address", 130.),
+            (Self::References, Style::Ida) => &[
+                ("Direction", 80.),
+                ("Type", 55.),
+                ("Address", 150.),
+                ("Function", 220.),
+                ("Text", 420.),
+            ],
+            (Self::Patches, _) => &[
+                ("Address", 150.),
                 ("Original", 200.),
                 ("Patched", 200.),
                 ("Now", 320.),
                 ("Function", 220.),
                 ("Careful", 420.),
             ],
-            Self::Scripts => &[
+            (Self::Scripts, _) => &[
                 ("Name", 290.),
                 ("From", 90.),
                 ("Category", 180.),
@@ -148,31 +183,41 @@ fn text(value: impl Into<SharedString>) -> Cell {
     Cell::Text(value.into())
 }
 
-fn function_row(f: Function) -> Row {
-    let address = f.address.clone();
-    Row::new(
-        &address,
-        vec![
+fn number(value: Option<u64>) -> Cell {
+    value.map_or_else(|| text(""), Cell::Number)
+}
+
+fn function_row(f: Function, look: Look) -> Row {
+    let start = look.address(&f.address);
+    let cells = match look.style {
+        Style::Standard => vec![
             text(f.name),
-            text(f.address),
+            text(start),
             Cell::Number(f.size),
             text(f.signature),
         ],
-    )
+        Style::Ida => vec![
+            text(f.name),
+            text(f.segment),
+            text(start),
+            Cell::Number(f.size),
+            text(f.signature),
+        ],
+    };
+    Row::new(&f.address, cells)
 }
 
-fn symbol_row(s: Symbol) -> Row {
+fn symbol_row(s: Symbol, look: Look) -> Row {
     let kind = match (s.external, s.exported) {
         (true, _) => "Import".to_string(),
         (_, true) => format!("{}, exported", s.kind),
         _ => s.kind,
     };
-    let address = s.address.clone();
     Row::new(
-        &address,
+        &s.address,
         vec![
             text(s.name),
-            text(s.address),
+            text(look.address(&s.address)),
             text(kind),
             text(s.namespace),
             text(s.source),
@@ -192,38 +237,106 @@ fn type_row(t: DataType) -> Row {
     )
 }
 
-fn string_row(s: DefinedString) -> Row {
-    let address = s.address.clone();
+fn string_row(s: DefinedString, look: Look) -> Row {
     let value = s.value.unwrap_or_default().replace(['\r', '\n', '\t'], " ");
+    let address = text(look.address(&s.address));
+    let (value, length, kind) = (text(value), Cell::Number(s.length as u64), text(s.kind));
+    let cells = match look.style {
+        Style::Standard => vec![address, value, length, kind],
+        Style::Ida => vec![address, length, kind, value],
+    };
+    Row::new(&s.address, cells)
+}
+
+fn segment_row(s: Segment, look: Look) -> Row {
+    // In IDA, a segment ends at the first address after it.
+    let end = match (look.style, Address::parse(&s.start)) {
+        (Style::Ida, Some(start)) => start.plus(s.size),
+        _ => s.end,
+    };
+    let mut access = s.access.chars().map(|allowed| match allowed {
+        '-' => text("."),
+        letter => text(letter.to_string()),
+    });
+    let mut allowed = || access.next().unwrap_or_else(|| text(""));
     Row::new(
-        &address,
+        &s.start,
         vec![
-            text(s.address),
-            text(value),
-            Cell::Number(s.length as u64),
-            text(s.kind),
+            text(s.name),
+            text(look.address(&s.start)),
+            text(look.address(&end)),
+            Cell::Number(s.size),
+            allowed(),
+            allowed(),
+            allowed(),
+            text(s.class),
+            text(s.comment.unwrap_or_default()),
         ],
     )
 }
 
-fn reference_row(x: Xref) -> Row {
-    let address = x.from.clone();
+fn import_row(i: Import, look: Look) -> Row {
     Row::new(
-        &address,
+        &i.address,
         vec![
-            text(x.from),
-            text(x.function.unwrap_or_default()),
-            text(x.kind),
-            text(x.text.unwrap_or_default()),
+            text(look.address(&i.address)),
+            number(i.ordinal),
+            text(i.name),
+            text(i.library),
         ],
     )
 }
 
-fn patch_row(p: Patch) -> Row {
+fn export_row(e: Export, look: Look) -> Row {
+    Row::new(
+        &e.address,
+        vec![
+            text(e.name),
+            text(look.address(&e.address)),
+            number(e.ordinal),
+        ],
+    )
+}
+
+/// `subject` is the place that is referred to.
+fn reference_row(x: Xref, subject: &str, look: Look) -> Row {
+    let from = text(look.address(&x.from));
+    let function = text(x.function.unwrap_or_default());
+    let instruction = text(x.text.unwrap_or_default());
+    let cells = match look.style {
+        Style::Standard => vec![from, function, text(x.kind), instruction],
+        Style::Ida => {
+            let offset = |address: &str| Address::parse(address).map(|address| address.offset);
+            let up = offset(&x.from) < offset(subject);
+            vec![
+                text(if up { "Up" } else { "Down" }),
+                text(reference_letter(&x.kind)),
+                from,
+                function,
+                instruction,
+            ]
+        }
+    };
+    Row::new(&x.from, cells)
+}
+
+/// One letter for calls (p), jumps (j), reading, writing, and taking the address (o).
+fn reference_letter(kind: &str) -> &'static str {
+    let has = |word| kind.to_uppercase().contains(word);
+    match () {
+        () if has("CALL") => "p",
+        () if has("JUMP") => "j",
+        () if has("WRITE") => "w",
+        () if has("READ") => "r",
+        () => "o",
+    }
+}
+
+fn patch_row(p: Patch, look: Look) -> Row {
     Row::new(
         &p.address,
         vec![
-            text(p.address.clone()),
+            text(look.address(&p.address)),
             text(p.original),
             text(p.patched),
             text(p.text),
@@ -247,6 +360,7 @@ fn script_row(s: Script) -> Row {
 
 struct Delegate {
     kind: TableKind,
+    style: Style,
     rows: Vec<Row>,
     /// Which rows are shown, in order.
     shown: Vec<usize>,
@@ -256,17 +370,9 @@ struct Delegate {
 
 impl Delegate {
     fn refresh(&mut self) {
-        let words: Vec<_> = self
-            .filter
-            .split_whitespace()
-            .map(str::to_lowercase)
-            .collect();
+        let words: Vec<_> = self.filter.split_whitespace().map(Word::new).collect();
         self.shown = (0..self.rows.len())
-            .filter(|&row| {
-                words
-                    .iter()
-                    .all(|word| self.rows[row].search.contains(word))
-            })
+            .filter(|&row| words.iter().all(|word| word.is_in(&self.rows[row].search)))
             .collect();
         if let Some((column, descending)) = self.sort {
             let rows = &self.rows;
@@ -280,7 +386,7 @@ impl Delegate {
 
 impl TableDelegate for Delegate {
     fn columns_count(&self, _: &App) -> usize {
-        self.kind.columns().len()
+        self.kind.columns(self.style).len()
     }
 
     fn rows_count(&self, _: &App) -> usize {
@@ -288,7 +394,7 @@ impl TableDelegate for Delegate {
     }
 
     fn column(&self, index: usize, _: &App) -> Column {
-        let (name, width) = self.kind.columns()[index];
+        let (name, width) = self.kind.columns(self.style)[index];
         Column::new(name, name)
             .width(px(width))
             .sortable()
@@ -341,10 +447,13 @@ pub struct TablePanel {
 }
 
 dock_panel!(TablePanel, "table", |this, cx| {
-    let kind = this.table.read(cx).delegate().kind;
+    let title = View::Table(this.table.read(cx).delegate().kind).title(Style::of(cx));
     match &this.subject {
-        Some(subject) => format!("{} to {subject}", kind.title()),
-        None => kind.title().to_string(),
+        Some(subject) => format!(
+            "{title} to {}",
+            this.session.read(cx).look(cx).address(subject)
+        ),
+        None => title.to_string(),
     }
 });
 
@@ -357,6 +466,7 @@ impl TablePanel {
     ) -> Self {
         let delegate = Delegate {
             kind,
+            style: Style::of(cx),
             rows: Vec::new(),
             shown: Vec::new(),
             filter: String::new(),
@@ -376,6 +486,7 @@ impl TablePanel {
             _ => {}
         })
         .detach();
+        cx.observe_global::<Settings>(Self::use_style).detach();
         cx.subscribe_in(&table, window, |this, table, event, window, cx| {
             let (TableEvent::SelectRow(row) | TableEvent::DoubleClickedRow(row)) = event else {
                 return;
@@ -386,6 +497,7 @@ impl TablePanel {
             };
             let place = delegate.rows[row].address.clone();
             let opens = matches!(event, TableEvent::DoubleClickedRow(_));
+            let style = delegate.style;
             match delegate.kind {
                 TableKind::Types if opens => {
                     window.dispatch_action(Box::new(EditType(place.to_string())), cx);
@@ -394,10 +506,16 @@ impl TablePanel {
                     window.dispatch_action(Box::new(EditScript(place.to_string())), cx);
                 }
                 TableKind::Types | TableKind::Scripts => {}
+                // Tables are in front of the code in the IDA style, so only a double click goes
+                // there.
+                _ if style == Style::Ida && !opens => {}
                 _ => {
                     let address = place.clone();
                     this.session
                         .update(cx, |session, cx| session.navigate(address, cx));
+                    if style == Style::Ida {
+                        window.dispatch_action(Box::new(ShowCode), cx);
+                    }
                 }
             }
             this.selected = Some(place);
@@ -432,6 +550,31 @@ impl TablePanel {
         }
     }
 
+    /// Has the columns of the style that the settings say. The rows for them come from the engine
+    /// once it writes in that style.
+    fn use_style(&mut self, cx: &mut Context<Self>) {
+        let style = Style::of(cx);
+        let delegate = self.table.read(cx).delegate();
+        let (kind, old) = (delegate.kind, delegate.style);
+        if style == old {
+            return;
+        }
+        let same = kind.columns(style) == kind.columns(old);
+        if !same {
+            self.load = None;
+            self.set_rows(Vec::new(), false, cx);
+        }
+        self.table.update(cx, |table, cx| {
+            let delegate = table.delegate_mut();
+            delegate.style = style;
+            if !same {
+                delegate.sort = None;
+                table.refresh(cx);
+            }
+            cx.notify();
+        });
+    }
+
     pub fn show_references_to(&mut self, address: SharedString, cx: &mut Context<Self>) {
         self.subject = Some(address);
         self.reload(cx);
@@ -444,16 +587,25 @@ impl TablePanel {
             self.set_rows(Vec::new(), false, cx);
             return;
         }
+        let look = self.session.read(cx).look(cx);
+        let none = json!({});
         match self.table.read(cx).delegate().kind {
-            TableKind::Functions => self.fetch("functions", json!({}), function_row, cx),
-            TableKind::Symbols => self.fetch("symbols", json!({}), symbol_row, cx),
-            TableKind::Types => self.fetch("types", json!({}), type_row, cx),
-            TableKind::Scripts => self.fetch("scripts", json!({}), script_row, cx),
-            TableKind::Patches => self.fetch("patches", json!({}), patch_row, cx),
-            TableKind::Strings => self.fetch("strings", json!({}), string_row, cx),
+            TableKind::Functions => {
+                self.fetch("functions", none, move |f| function_row(f, look), cx);
+            }
+            TableKind::Symbols => self.fetch("symbols", none, move |s| symbol_row(s, look), cx),
+            TableKind::Types => self.fetch("types", none, type_row, cx),
+            TableKind::Scripts => self.fetch("scripts", none, script_row, cx),
+            TableKind::Patches => self.fetch("patches", none, move |p| patch_row(p, look), cx),
+            TableKind::Strings => self.fetch("strings", none, move |s| string_row(s, look), cx),
+            TableKind::Segments => self.fetch("segments", none, move |s| segment_row(s, look), cx),
+            TableKind::Imports => self.fetch("imports", none, move |i| import_row(i, look), cx),
+            TableKind::Exports => self.fetch("exports", none, move |e| export_row(e, look), cx),
             TableKind::References => match self.subject.clone() {
                 Some(address) => {
-                    self.fetch("xrefs", json!({ "address": address }), reference_row, cx);
+                    let params = json!({ "address": address });
+                    let to_row = move |x| reference_row(x, &address, look);
+                    self.fetch("xrefs", params, to_row, cx);
                 }
                 None => self.set_rows(Vec::new(), false, cx),
             },
@@ -464,7 +616,7 @@ impl TablePanel {
         &mut self,
         method: &str,
         params: serde_json::Value,
-        to_row: fn(T) -> Row,
+        to_row: impl Fn(T) -> Row + Send + 'static,
         cx: &mut Context<Self>,
     ) {
         let answer = self.session.read(cx).request::<Rows<T>>(method, params);
@@ -557,12 +709,17 @@ impl Render for TablePanel {
         let content = if let Some(error) = &self.error {
             empty(error.clone(), cx).into_any_element()
         } else if total == 0 {
-            let hint = match (delegate.kind, self.session.read(cx).program.is_some()) {
-                (_, false) => "Open a program first",
+            let hint = match (delegate.kind, delegate.style) {
+                _ if !open => "Open a program first",
                 (TableKind::References, _) if self.subject.is_none() => {
-                    "Press X in the listing to see what refers to the cursor"
+                    "Press X in the code to see what refers to the cursor"
                 }
-                (TableKind::Patches, _) => "Press P in the listing to change an instruction",
+                (TableKind::Patches, Style::Standard) => {
+                    "Press P in the listing to change an instruction"
+                }
+                (TableKind::Patches, Style::Ida) => {
+                    "Press Ctrl+Alt+K in the code to change an instruction"
+                }
                 _ => "Nothing here",
             };
             empty(hint, cx).into_any_element()
@@ -621,6 +778,7 @@ mod tests {
         };
         let mut delegate = Delegate {
             kind: TableKind::Functions,
+            style: Style::Standard,
             rows: vec![
                 row("main", 90),
                 row("Read_file", 1000),
@@ -644,6 +802,49 @@ mod tests {
         delegate.filter = "read line".into();
         delegate.refresh();
         assert_eq!(delegate.shown, [2]);
+    }
+
+    #[test]
+    fn rows_have_a_cell_for_every_column() {
+        for style in [Style::Standard, Style::Ida] {
+            let look = Look::new(style, "x86:LE:64:default");
+            let count = |kind: TableKind| kind.columns(style).len();
+            let function = json!({
+                "address": "140001000", "name": "f", "signature": "void f()", "size": 4,
+                "segment": ".text", "thunk": false,
+            });
+            let function = function_row(serde_json::from_value(function).unwrap(), look);
+            assert_eq!(function.cells.len(), count(TableKind::Functions));
+            let string = json!({ "address": "1400", "value": "a", "type": "string", "length": 2 });
+            let string = string_row(serde_json::from_value(string).unwrap(), look);
+            assert_eq!(string.cells.len(), count(TableKind::Strings));
+            let segment = json!({
+                "name": ".text", "start": "140001000", "end": "140001fff", "size": 4096,
+                "access": "R-X", "class": "CODE",
+            });
+            let segment = segment_row(serde_json::from_value(segment).unwrap(), look);
+            assert_eq!(segment.cells.len(), count(TableKind::Segments));
+            let end = match style {
+                Style::Standard => "140001fff",
+                Style::Ida => "0000000140002000",
+            };
+            assert_eq!(segment.cells[2].text(), end);
+            let import = json!({ "address": "1400", "name": "Sleep", "library": "KERNEL32.DLL" });
+            let import = import_row(serde_json::from_value(import).unwrap(), look);
+            assert_eq!(import.cells.len(), count(TableKind::Imports));
+            let export = json!({ "address": "1400", "name": "DllMain", "ordinal": 1 });
+            let export = export_row(serde_json::from_value(export).unwrap(), look);
+            assert_eq!(export.cells.len(), count(TableKind::Exports));
+            let xref = json!({ "from": "1300", "type": "UNCONDITIONAL_CALL" });
+            let xref = reference_row(serde_json::from_value(xref).unwrap(), "1400", look);
+            assert_eq!(xref.cells.len(), count(TableKind::References));
+            if style == Style::Ida {
+                assert_eq!(
+                    (&*xref.cells[0].text(), &*xref.cells[1].text()),
+                    ("Up", "p")
+                );
+            }
+        }
     }
 
     #[test]

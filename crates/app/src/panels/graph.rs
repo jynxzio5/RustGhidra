@@ -23,6 +23,8 @@ use crate::{
     graph_layout::{Layout, layout},
     palette::Palette,
     session::{Session, SessionEvent},
+    settings::Style,
+    views::View,
 };
 
 /// Sizes at a zoom of 1.
@@ -64,9 +66,12 @@ pub struct GraphPanel {
     dragged_from: Option<Point<Pixels>>,
 }
 
-dock_panel!(GraphPanel, "graph", |this, _cx| match &this.name {
-    Some(name) => format!("Graph: {name}"),
-    None => "Graph".to_string(),
+dock_panel!(GraphPanel, "graph", |this, cx| {
+    let title = View::Graph.title(Style::of(cx));
+    match &this.name {
+        Some(name) if Style::of(cx) == Style::Standard => format!("{title}: {name}"),
+        _ => title.to_string(),
+    }
 });
 
 impl GraphPanel {

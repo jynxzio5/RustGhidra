@@ -19,7 +19,7 @@ final class FunctionGraph {
 	private FunctionGraph() {
 	}
 
-	static JsonObject of(Program program, Function function, TaskMonitor monitor)
+	static JsonObject of(Program program, Function function, Style style, TaskMonitor monitor)
 			throws BridgeException, CancelledException {
 		List<CodeBlock> blocks = new ArrayList<>();
 		CodeBlockIterator found = new BasicBlockModel(program, false)
@@ -27,7 +27,7 @@ final class FunctionGraph {
 		while (found.hasNext()) {
 			blocks.add(found.next());
 			if (blocks.size() > MOST_BLOCKS) {
-				throw new BridgeException("too_large", function.getName(true) +
+				throw new BridgeException("too_large", style.name(function) +
 					" has more than " + MOST_BLOCKS + " blocks, which is too many for a graph");
 			}
 		}
@@ -49,15 +49,16 @@ final class FunctionGraph {
 				row.addProperty("address", instruction.getAddress().toString());
 				row.addProperty("kind", "unit");
 				row.addProperty("length", instruction.getLength());
-				Session.renderUnit(program, instruction.getAddress(), row);
+				Session.renderUnit(program, instruction.getAddress(), row, style);
 				rows.add(row);
 			}
 			Address start = block.getFirstStartAddress();
 			JsonObject node = new JsonObject();
 			node.addProperty("address", start.toString());
 			var symbol = program.getSymbolTable().getPrimarySymbol(start);
-			if (symbol != null) {
-				node.addProperty("label", symbol.getName());
+			String label = symbol == null ? style.unnamed(program, start) : style.label(symbol);
+			if (label != null) {
+				node.addProperty("label", label);
 			}
 			node.add("rows", rows);
 			nodes.add(node);
@@ -89,7 +90,7 @@ final class FunctionGraph {
 		}
 		JsonObject graph = new JsonObject();
 		graph.addProperty("address", entry.toString());
-		graph.addProperty("name", function.getName(true));
+		graph.addProperty("name", style.name(function));
 		graph.add("blocks", nodes);
 		graph.add("edges", edges);
 		return graph;

@@ -67,7 +67,8 @@ pub enum Sort {
 
 #[derive(Deserialize, Serialize, JsonSchema)]
 pub struct ListFunctions {
-    /// Regular expression the name has to match. Case is ignored.
+    /// Regular expression the name has to match. Case is ignored. IDA's names for functions without
+    /// one, such as sub_401000, work here and everywhere else too.
     filter: Option<String>,
     /// Only functions that still have a generated name such as FUN_00401000.
     unnamed: Option<bool>,

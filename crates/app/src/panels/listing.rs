@@ -17,11 +17,16 @@ use crate::{
     },
     palette::Palette,
     session::{Session, SessionEvent},
+    settings::Style,
+    views::View,
 };
 
 const PAGE: usize = 256;
 /// The address, bytes and mnemonic columns together.
 const COLUMNS_WIDTH: Pixels = px(470.);
+const MNEMONIC_WIDTH: Pixels = px(84.);
+/// How much further to the right instructions are than names, in the IDA style.
+const INDENT: Pixels = px(130.);
 /// Pages kept in memory. Enough to scroll around without asking again.
 const MOST_PAGES: usize = 64;
 
@@ -37,7 +42,8 @@ pub struct ListingPanel {
     error: Option<SharedString>,
 }
 
-dock_panel!(ListingPanel, "listing", |_this, _cx| "Listing");
+dock_panel!(ListingPanel, "listing", |_this, cx| View::Listing
+    .title(Style::of(cx)));
 
 impl RowView for ListingPanel {
     fn scroll(&mut self) -> &mut RowScroll {
@@ -209,7 +215,87 @@ impl ListingPanel {
         }
     }
 
-    fn render_row(&self, index: usize, cx: &mut Context<Self>) -> AnyElement {
+    /// The place, instruction and comments of a row. Names are further to the left, so they stand
+    /// out without any lines around them.
+    fn render_ida_row(
+        &self,
+        index: usize,
+        row: &ListingRow,
+        place: Pixels,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let colors = Palette::get();
+        let text = row.text.clone().unwrap_or_default();
+        let detail = row.detail.clone().unwrap_or_default();
+        let muted = cx.theme().muted_foreground;
+        let is_x86 = self
+            .session
+            .read(cx)
+            .program
+            .as_ref()
+            .is_some_and(|program| program.language.starts_with("x86"));
+        let remark = |text: String| div().ml_6().text_color(colors.comment).child(text);
+        let uses = row.uses.as_ref().filter(|uses| !uses.is_empty());
+        let uses = uses.map(|uses| div().ml_6().text_color(muted).child(format!("; {uses}")));
+
+        let mut parts = vec![
+            div()
+                .w(place)
+                .flex_none()
+                .text_color(colors.address)
+                .child(row.place.clone().unwrap_or_default())
+                .into_any_element(),
+        ];
+        match row.kind {
+            RowKind::Block => {
+                let line = div().text_color(colors.label).child(format!("; {text}"));
+                parts.push(line.into_any_element());
+                parts.push(remark(detail).into_any_element());
+            }
+            RowKind::Function => {
+                let name = div().text_color(colors.function).child(text);
+                parts.push(name.into_any_element());
+                if is_x86 {
+                    let word = div().ml_2().text_color(colors.mnemonic).child("proc near");
+                    parts.push(word.into_any_element());
+                }
+                parts.push(remark(format!("; {detail}")).into_any_element());
+                parts.extend(uses.map(IntoElement::into_any_element));
+            }
+            RowKind::Label => {
+                let text = if row.code { format!("{text}:") } else { text };
+                let name = div().text_color(colors.label).child(text);
+                parts.push(name.into_any_element());
+                parts.extend(uses.map(IntoElement::into_any_element));
+            }
+            RowKind::PreComment => {
+                let text = format!("; {}", text.replace('\n', "  "));
+                let comment = div().pl(INDENT).text_color(colors.comment).child(text);
+                parts.push(comment.into_any_element());
+            }
+            RowKind::Unit | RowKind::Undefined => {
+                let color = match (row.patched, row.code) {
+                    (true, _) => colors.patched,
+                    (_, true) => colors.mnemonic,
+                    _ => colors.label,
+                };
+                let mnemonic = div()
+                    .ml(INDENT)
+                    .min_w(MNEMONIC_WIDTH)
+                    .flex_none()
+                    .text_color(color)
+                    .child(format!("{} ", row.mnemonic.clone().unwrap_or_default()));
+                parts.push(mnemonic.into_any_element());
+                parts.extend(self.render_operands(index, &row.operands, cx));
+                parts.extend(row.comment.as_ref().map(|comment| {
+                    remark(format!("; {}", comment.replace('\n', "  "))).into_any_element()
+                }));
+            }
+        }
+        parts
+    }
+
+    fn render_row(&self, index: usize, place: Pixels, cx: &mut Context<Self>) -> AnyElement {
         let colors = Palette::get();
         let line = h_flex()
             .id(("row", index))
@@ -238,6 +324,16 @@ impl ListingPanel {
         let Some(row) = self.row(index) else {
             return line.into_any_element();
         };
+        if row.place.is_some() || Style::of(cx) == Style::Ida {
+            let parts = self.render_ida_row(index, row, place, cx);
+            let begins = matches!(row.kind, RowKind::Block | RowKind::Function);
+            return line
+                .when(begins, |line| {
+                    line.border_t_1().border_color(cx.theme().border)
+                })
+                .children(parts)
+                .into_any_element();
+        }
         let text = SharedString::from(row.text.clone().unwrap_or_default());
         let detail = SharedString::from(row.detail.clone().unwrap_or_default());
         let muted = cx.theme().muted_foreground;
@@ -294,7 +390,7 @@ impl ListingPanel {
                 )
                 .child(
                     div()
-                        .min_w(px(84.))
+                        .min_w(MNEMONIC_WIDTH)
                         .flex_none()
                         .text_color(if row.code {
                             colors.mnemonic
@@ -365,7 +461,7 @@ fn characters(row: &ListingRow) -> usize {
         .iter()
         .map(|operand| operand.text.len() + 2)
         .sum();
-    operands + length(&row.text) + length(&row.detail) + length(&row.comment)
+    operands + length(&row.text) + length(&row.detail) + length(&row.comment) + length(&row.uses)
 }
 
 fn column(width: f32) -> gpui::Div {
@@ -392,11 +488,20 @@ impl Render for ListingPanel {
             empty("Open a program to see its listing", cx)
         } else {
             self.load_visible(cx);
+            let place = self
+                .scroll
+                .rows
+                .rows()
+                .filter_map(|row| self.row(row)?.place.as_ref())
+                .map(String::len)
+                .max()
+                .unwrap_or_default();
+            let place = CHARACTER_WIDTH * (place + 1) as f32;
             let rows = self
                 .scroll
                 .rows
                 .rows()
-                .map(|row| self.render_row(row, cx))
+                .map(|row| self.render_row(row, place, cx))
                 .collect();
             let longest = self
                 .scroll
