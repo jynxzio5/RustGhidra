@@ -35,6 +35,9 @@ const OLD: &str = "old";
 const PROBLEM: &str = "problem.txt";
 /// Whoever has this file open is the only one who works in the folder.
 const LOCK: &str = "lock";
+/// Where Windows keeps what our installer has said about the app.
+#[cfg(windows)]
+const INSTALLED: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\RustGhidra_is1";
 /// How long to wait for others to let go of a file.
 const PATIENCE: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
 
@@ -186,7 +189,27 @@ impl Folder {
         if let Err(error) = &result {
             fs::write(self.update().join(PROBLEM), format!("{error:#}")).ok();
         }
+        #[cfg(windows)]
+        if result.is_ok() {
+            // Folders that were not made by the installer are not in that list.
+            self.tell_windows(waiting.version).ok();
+        }
         result.map(|()| Some(waiting.version))
+    }
+
+    /// Corrects the version in the list of installed apps, where the installer has put this one.
+    #[cfg(windows)]
+    fn tell_windows(&self, version: Version) -> Result<()> {
+        let key = windows_registry::CURRENT_USER
+            .options()
+            .read()
+            .write()
+            .open(INSTALLED)?;
+        let installed = fs::canonicalize(key.get_string("InstallLocation")?)?;
+        if installed == fs::canonicalize(&self.path)? {
+            key.set_string("DisplayVersion", version.to_string())?;
+        }
+        Ok(())
     }
 
     fn put_in_place(&self, version: Version) -> Result<()> {

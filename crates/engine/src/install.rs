@@ -23,7 +23,7 @@ impl Install {
         for needed in [UTILITY_JAR, BRIDGE_JAR, LAUNCH_PROPERTIES] {
             if !root.join(needed).is_file() {
                 return Err(Error::Install(format!(
-                    "{} is not a rustGhidra engine: {needed} is missing",
+                    "{} is not a RustGhidra engine: {needed} is missing",
                     root.display()
                 )));
             }

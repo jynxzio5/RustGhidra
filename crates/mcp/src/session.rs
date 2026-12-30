@@ -2,8 +2,6 @@
 
 use std::{
     env, fs,
-    fs::File,
-    io,
     path::{Path, PathBuf, absolute},
     pin::pin,
     sync::{Arc, Mutex, PoisonError},
@@ -12,11 +10,11 @@ use std::{
 
 use engine::{
     Engine, Error, Event, Imported, Install, ProgramInfo, Progress, ProjectInfo, ScriptResult,
+    own_project, own_projects,
 };
 use futures::StreamExt;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use tokio::{sync::watch, task::JoinHandle, time::timeout};
 
 /// Many agents give up on a call after a minute, so waiting for analysis stops before that.
@@ -189,7 +187,7 @@ impl Session {
         let file = file.map(existing).transpose()?;
         let project = match (project, &file) {
             (Some(project), _) => absolute(project).map_err(|e| e.to_string())?,
-            (None, Some(file)) => own_project(file)?,
+            (None, Some(file)) => own_project(file).map_err(|e| e.to_string())?,
             (None, None) => return Err("Give a file to import, or a project to open.".into()),
         };
         let info = self.open_project(&project).await?;
@@ -256,22 +254,13 @@ impl Session {
         let place = json!({ "directory": directory, "name": name.to_string_lossy() });
         let method = if project.is_file() {
             "project.open"
-        } else if project.starts_with(own_projects()?) {
+        } else if project.starts_with(own_projects().map_err(|e| e.to_string())?) {
             fs::create_dir_all(directory).map_err(|e| e.to_string())?;
             "project.create"
         } else {
             return Err(format!("There is no project at {}", project.display()));
         };
-        let info = self.request(method, place).await.map_err(|error| {
-            if error.to_lowercase().contains("lock") {
-                format!(
-                    "{} is in use. Close it in RustGhidra or in the other agent first.",
-                    project.display()
-                )
-            } else {
-                error
-            }
-        })?;
+        let info = self.request(method, place).await?;
         self.project = Some(project.to_owned());
         Ok(info)
     }
@@ -345,54 +334,6 @@ fn existing(file: &str) -> Outcome<PathBuf> {
     }
 }
 
-/// Where programs opened by agents are kept, so that opening one again is instant.
-fn own_projects() -> Outcome<PathBuf> {
-    if let Some(folder) = env::var_os("RUSTGHIDRA_PROJECTS") {
-        return absolute(PathBuf::from(folder)).map_err(|e| e.to_string());
-    }
-    let folder = if cfg!(windows) {
-        env::var_os("LOCALAPPDATA").map(PathBuf::from)
-    } else {
-        env::var_os("XDG_DATA_HOME")
-            .map(PathBuf::from)
-            .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")))
-    };
-    folder
-        .map(|folder| {
-            // How the name was written up to version 0.1.11. Linux sees a difference.
-            let before = folder.join("rustGhidra");
-            let ours = if !cfg!(windows) && before.is_dir() {
-                before
-            } else {
-                folder.join("RustGhidra")
-            };
-            ours.join("projects")
-        })
-        .ok_or_else(|| "Set RUSTGHIDRA_PROJECTS to a folder for projects".into())
-}
-
-/// One project for each file, named after its contents: a changed file is a new program.
-fn own_project(file: &Path) -> Outcome<PathBuf> {
-    let mut hash = Sha256::new();
-    File::open(file)
-        .and_then(|mut file| io::copy(&mut file, &mut hash))
-        .map_err(|e| format!("Could not read {}: {e}", file.display()))?;
-    let hash: String = hash.finalize()[..6]
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
-    let name: String = file
-        .file_stem()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-        .take(40)
-        .collect();
-    let name = format!("{name}-{hash}");
-    Ok(own_projects()?.join(&name).join(format!("{name}.gpr")))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -412,21 +353,5 @@ mod tests {
             describe(Some(&progress("Strings", 1, 4))),
             "Strings, 25% of this step"
         );
-    }
-
-    #[test]
-    fn a_project_is_named_after_the_file_and_its_contents() {
-        let folder = env::temp_dir().join(format!("rustghidra-name-{}", std::process::id()));
-        fs::create_dir_all(&folder).unwrap();
-        let file = folder.join("my app.v2.exe");
-        fs::write(&file, "one").unwrap();
-        let first = own_project(&file).unwrap();
-        fs::write(&file, "two").unwrap();
-        let second = own_project(&file).unwrap();
-        fs::remove_dir_all(&folder).unwrap();
-        let name = first.file_stem().unwrap().to_str().unwrap();
-        assert!(name.starts_with("my_app_v2-"), "{name}");
-        assert_eq!(first.extension().unwrap(), "gpr");
-        assert_ne!(first, second);
     }
 }

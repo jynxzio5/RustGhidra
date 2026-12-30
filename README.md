@@ -6,9 +6,9 @@
 
 **The power of Ghidra in a fast native app, for you and for your AI agents.**
 
-[![Build](https://github.com/jynxzio5/rustGhidra/actions/workflows/build.yml/badge.svg?branch=main)](https://github.com/jynxzio5/rustGhidra/actions/workflows/build.yml)
-[![Latest version](https://img.shields.io/github/v/release/jynxzio5/rustGhidra?label=version&color=f47230)](https://github.com/jynxzio5/rustGhidra/releases/latest)
-[![Licence](https://img.shields.io/github/license/jynxzio5/rustGhidra?label=licence&color=257de0)](LICENSE)
+[![Build](https://github.com/jynxzio5/RustGhidra/actions/workflows/build.yml/badge.svg?branch=main)](https://github.com/jynxzio5/RustGhidra/actions/workflows/build.yml)
+[![Latest version](https://img.shields.io/github/v/release/jynxzio5/RustGhidra?label=version&color=f47230)](https://github.com/jynxzio5/RustGhidra/releases/latest)
+[![Licence](https://img.shields.io/github/license/jynxzio5/RustGhidra?label=licence&color=257de0)](LICENSE)
 
 [Download](#download) · [What it does](#what-it-does) · [Speed](#speed) ·
 [IDA style](#ida-style) · [Debugger](#debugger) · [AI agents](#for-ai-agents) ·
@@ -24,9 +24,21 @@ decompiled C, strings and references side by side. The window is written in Rust
 
 ## Download
 
-Get the [latest version](https://github.com/jynxzio5/rustGhidra/releases/latest), unpack it and start
-RustGhidra. Everything it needs is included. On Linux, `add-to-menu.sh` puts it in the applications
-menu. Every push to `main` publishes a new version for Windows and Linux.
+Get one of these from the [latest version](https://github.com/jynxzio5/RustGhidra/releases/latest).
+Everything the app needs is included.
+
+| File | What to do with it |
+| --- | --- |
+| `…-windows-x64-setup.exe` | Start it to install RustGhidra on Windows |
+| `…-windows-x64.zip` | The portable version for Windows: unpack it and start `RustGhidra.exe` |
+| `…-linux-x64.tar.gz` | Unpack it and start `rustghidra`. `add-to-menu.sh` puts it in the applications menu |
+
+The installer puts RustGhidra in the start menu, for you only and without admin rights. If you like,
+it also adds "Open with RustGhidra" to the right-click menu of programs. You can uninstall it in the
+settings of Windows, which leaves your projects alone. The installer is not signed, so Windows may
+warn you about it: choose "More info" and then "Run anyway".
+
+Every push to `main` publishes a new version for Windows and Linux.
 
 RustGhidra updates itself. When there is a new version, a button in the title bar says so and shows
 what is new. It downloads only the files that have changed, usually less than a tenth of the whole
@@ -97,6 +109,8 @@ other. Other programs and computers give other numbers.
 claude mcp add rustghidra -- /path/to/rustghidra-mcp
 ```
 
+The Windows installer puts it in `%LOCALAPPDATA%\Programs\RustGhidra`.
+
 To let agents also run scripts, put `--scripts` at the end of that command. A script can do anything
 on your computer that you can, so this is off unless you ask for it.
 
@@ -119,7 +133,8 @@ itself. The window does not have to be open.
 
 Agents keep their work in their own projects, in `%LOCALAPPDATA%\RustGhidra\projects` on Windows and
 `~/.local/share/RustGhidra/projects` on Linux. Open one in the app to see what an agent found, or
-give an agent the path of your own project. Only one of them can have a project open at a time. The
+give an agent the path of your own project. "Open with RustGhidra" and `rustghidra /path/to/program`
+use the same projects. Only one of them can have a project open at a time. The
 server never changes the original program file, runs the program or opens a network port. Only a
 script could do that. The debugger is only in the window, where you start it yourself.
 
@@ -270,8 +285,8 @@ written for Ghidra work as they are, except those in Python and those that open 
 ## What is written in what
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/jynxzio5/rustGhidra/pictures/languages-dark.svg">
-  <img src="https://raw.githubusercontent.com/jynxzio5/rustGhidra/pictures/languages-light.svg" alt="Squares for the lines of code in each part of RustGhidra, colored by language: Rust, Java or C++">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/jynxzio5/RustGhidra/pictures/languages-dark.svg">
+  <img src="https://raw.githubusercontent.com/jynxzio5/RustGhidra/pictures/languages-light.svg" alt="Squares for the lines of code in each part of RustGhidra, colored by language: Rust, Java or C++">
 </picture>
 
 What you see and what agents talk to is Rust. The Java part gives Rust access to Ghidra's engine, and

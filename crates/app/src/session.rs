@@ -62,6 +62,8 @@ pub enum SessionEvent {
     /// A search for everything has ended. What it found is in `Session::found`.
     Found,
     Notice(Level, SharedString),
+    /// This file should come into the project that is open.
+    Import(String),
 }
 
 pub struct Job {
@@ -75,6 +77,8 @@ pub struct Job {
 pub struct StartWith {
     pub project: Option<PathBuf>,
     pub program: Option<String>,
+    /// A program that is not in a project, or in the one that it has of its own.
+    pub file: Option<PathBuf>,
 }
 
 /// What someone looks for, and how.
@@ -196,6 +200,8 @@ impl Session {
                 self.use_style(cx);
                 if let Some(project) = self.start_with.project.take() {
                     self.open_project_at(project, false, false, cx);
+                } else if let Some(file) = self.start_with.file.take() {
+                    self.open_own_project(file, cx);
                 }
             }
             Event::Progress(progress) => {
@@ -360,6 +366,44 @@ impl Session {
         );
     }
 
+    /// Opens the project that a file has of its own, where agents also keep their work on it.
+    fn open_own_project(&mut self, file: PathBuf, cx: &mut Context_) {
+        let path = file.clone();
+        let project = cx.background_spawn(async move {
+            let project = engine::own_project(&std::path::absolute(path)?)?;
+            let is_new = !project.is_file();
+            if let Some(folder) = project.parent() {
+                std::fs::create_dir_all(folder)?;
+            }
+            std::io::Result::Ok((project, is_new))
+        });
+        cx.spawn(async move |this, cx| {
+            let project = project.await;
+            this.update(cx, |this, cx| match project {
+                Ok((project, is_new)) => {
+                    this.start_with.file = Some(file);
+                    this.open_project_at(project, is_new, false, cx);
+                }
+                Err(error) => this.notice(Level::Error, error.to_string(), cx),
+            })
+        })
+        .detach_and_log_err(cx);
+    }
+
+    /// Opens the file that the app was started with, once its project is there.
+    fn open_first_file(&mut self, file: PathBuf, cx: &mut Context_) {
+        let name = file.file_name().unwrap_or_default().to_string_lossy();
+        let files = self.project.iter().flat_map(|project| &project.files);
+        let mut known = files.filter(|f| f.program && f.name == name);
+        if let Some(path) = known.next().map(|f| f.path.clone()) {
+            self.open_program(path, false, cx);
+            return;
+        }
+        let file = std::path::absolute(&file).unwrap_or(file);
+        let file = file.to_string_lossy().into_owned();
+        cx.emit(SessionEvent::Import(file));
+    }
+
     /// Creates or opens a project. Any open one is closed first; `save` says what to do with edits.
     fn open_project(
         &mut self,
@@ -369,6 +413,8 @@ impl Session {
         save: bool,
         cx: &mut Context_,
     ) {
+        // This is for the first project only, even if that one does not open.
+        let start_with = std::mem::take(&mut self.start_with);
         let params = json!({ "directory": directory, "name": name });
         let method = if create {
             "project.create"
@@ -390,11 +436,13 @@ impl Session {
                         method,
                         params,
                         cx,
-                        |this, project, cx| {
+                        move |this, project, cx| {
                             this.project = Some(project);
                             cx.emit(SessionEvent::ProjectChanged);
-                            if let Some(program) = this.start_with.program.take() {
+                            if let Some(program) = start_with.program {
                                 this.open_program(program, false, cx);
+                            } else if let Some(file) = start_with.file {
+                                this.open_first_file(file, cx);
                             }
                         },
                     );

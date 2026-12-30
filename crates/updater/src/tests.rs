@@ -167,7 +167,7 @@ fn release_with_list(version: &str, content: &[u8], url: String, list: Option<&s
     }
     let answer = json!({
         "tag_name": format!("v{version}"),
-        "body": "Something new\r\n- And more\r\n\r\n---\r\nUnpack it",
+        "body": "Something new\r\n\r\n- And more,\r\n  in two lines\r\n- Last\r\n\r\n---\r\nUnpack it",
         "assets": assets,
     });
     read(&answer.to_string()).unwrap()
@@ -198,7 +198,10 @@ fn a_new_version_takes_the_place_of_the_old_one() {
 
     let content = package(&room, "0.1.13");
     let release = release("0.1.13", &content, serve(content.clone()));
-    assert_eq!(release.notes, "Something new\n- And more");
+    assert_eq!(
+        release.notes,
+        "Something new\n\n- And more, in two lines\n- Last"
+    );
     let mut steps = Vec::new();
     folder
         .prepare(&release, &GO_ON, |step| steps.push(step))

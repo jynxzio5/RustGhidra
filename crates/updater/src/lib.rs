@@ -12,7 +12,7 @@ pub use folder::{Folder, Progress, Waiting};
 pub use release::{Release, Version, latest};
 
 /// Where people can get every version themselves.
-pub const PAGE: &str = "https://github.com/jynxzio5/rustGhidra/releases/latest";
+pub const PAGE: &str = "https://github.com/jynxzio5/RustGhidra/releases/latest";
 
 #[cfg(test)]
 mod tests;

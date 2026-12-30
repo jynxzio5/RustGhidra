@@ -60,7 +60,7 @@ static LOGO: LazyLock<Arc<Image>> = LazyLock::new(|| {
 });
 
 /// The part of our page that lists the shortcuts.
-const MANUAL: &str = "https://github.com/jynxzio5/rustGhidra#shortcuts";
+const MANUAL: &str = "https://github.com/jynxzio5/RustGhidra#shortcuts";
 const LEFT_WIDTH: gpui::Pixels = px(330.);
 
 pub struct Workspace {
@@ -573,6 +573,7 @@ impl Workspace {
                 }
             }
             SessionEvent::ShowCode => self.show_code(window, cx),
+            SessionEvent::Import(file) => self.import(file.clone(), false, window, cx),
             SessionEvent::Found => self.show(View::Table(TableKind::Found), window, cx),
             SessionEvent::LeftFunctions => {
                 // There is only room for one of them in the IDA style.
@@ -752,28 +753,33 @@ impl Workspace {
                     return anyhow::Ok(());
                 };
                 let file = path.to_string_lossy().into_owned();
-                let probe = this.update(cx, |this, cx| {
-                    let params = json!({ "file": file });
-                    this.session
-                        .read(cx)
-                        .request::<Vec<LoadSpec>>("import.probe", params)
-                })?;
-                let specs = probe.await;
-                this.update_in(cx, |this, window, cx| {
-                    this.session.update(cx, |session, cx| match specs {
-                        Err(error) => session.notice(Level::Error, error.to_string(), cx),
-                        Ok(specs) if specs.iter().any(|spec| spec.preferred) => {
-                            session.import(file, None, save, cx);
-                        }
-                        Ok(specs) => {
-                            let session = cx.entity();
-                            choose_loader(session, file, specs, save, window, cx);
-                        }
-                    });
-                })
+                this.update_in(cx, |this, window, cx| this.import(file, save, window, cx))
             })
             .detach_and_log_err(cx);
         });
+    }
+
+    /// Imports a file, after asking what it is if the engine cannot tell.
+    fn import(&mut self, file: String, save: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let params = json!({ "file": file });
+        let session = self.session.read(cx);
+        let specs = session.request::<Vec<LoadSpec>>("import.probe", params);
+        cx.spawn_in(window, async move |this, cx| {
+            let specs = specs.await;
+            this.update_in(cx, |this, window, cx| {
+                this.session.update(cx, |session, cx| match specs {
+                    Err(error) => session.notice(Level::Error, error.to_string(), cx),
+                    Ok(specs) if specs.iter().any(|spec| spec.preferred) => {
+                        session.import(file, None, save, cx);
+                    }
+                    Ok(specs) => {
+                        let session = cx.entity();
+                        choose_loader(session, file, specs, save, window, cx);
+                    }
+                });
+            })
+        })
+        .detach_and_log_err(cx);
     }
 
     fn open_program(&mut self, action: &OpenProgram, window: &mut Window, cx: &mut Context<Self>) {

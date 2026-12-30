@@ -15,20 +15,33 @@ mod updates;
 mod views;
 mod workspace;
 
+use std::path::PathBuf;
+
 use gpui::{App, AppContext, Bounds, WindowBounds, WindowOptions, px, size};
 use gpui_component::{Root, TitleBar};
 use session::StartWith;
 use settings::Settings;
 use workspace::Workspace;
 
-/// Usage: `rustghidra [project.gpr [/program/in/project]]`
+/// Usage: `rustghidra [project.gpr [/program/in/project]]` or `rustghidra program`
 fn main() {
     let mut arguments = std::env::args_os().skip(1);
+    let first = arguments.next().map(PathBuf::from);
+    let is_project = first
+        .as_ref()
+        .and_then(|path| path.extension())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("gpr"));
+    let (project, file) = if is_project {
+        (first, None)
+    } else {
+        (None, first)
+    };
     let start_with = StartWith {
-        project: arguments.next().map(Into::into),
+        project,
         program: arguments
             .next()
             .map(|path| path.to_string_lossy().into_owned()),
+        file,
     };
     gpui_platform::application()
         .with_assets(gpui_kit_assets::AllAssets)

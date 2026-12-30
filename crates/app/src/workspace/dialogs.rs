@@ -533,7 +533,7 @@ pub fn about(engine: String, window: &mut Window, cx: &mut App) {
                 .text_sm()
                 .child(format!("Version: {version}"))
                 .child(format!("Engine: Ghidra {engine}"))
-                .child("github.com/jynxzio5/rustGhidra"),
+                .child("github.com/jynxzio5/RustGhidra"),
         )
     });
 }

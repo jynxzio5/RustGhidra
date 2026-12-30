@@ -9,7 +9,7 @@ use ureq::{
     tls::{RootCerts, TlsConfig},
 };
 
-const LATEST: &str = "https://api.github.com/repos/jynxzio5/rustGhidra/releases/latest";
+const LATEST: &str = "https://api.github.com/repos/jynxzio5/RustGhidra/releases/latest";
 
 /// What the name of the package for this system ends with.
 const PACKAGE: &str = if cfg!(windows) {
@@ -111,7 +111,7 @@ pub(crate) fn read(answer: &str) -> Result<Release> {
     let notes = notes.split("\n---\n").next().unwrap_or_default();
     Ok(Release {
         version,
-        notes: notes.trim().into(),
+        notes: unwrapped(notes.trim()),
         package: package.clone(),
         list: find(LIST).cloned(),
     })
@@ -137,4 +137,32 @@ pub(crate) fn agent(whole: Option<Duration>) -> Agent {
         .timeout_per_read(Some(Duration::from_secs(30)))
         .build()
         .into()
+}
+
+/// Puts lines that were wrapped together again, because the window shows every line break.
+fn unwrapped(notes: &str) -> String {
+    let mut text = String::new();
+    let mut wrapped = false;
+    for line in notes.lines() {
+        let words = line.trim();
+        let starts = words.is_empty() || words.starts_with(['#', '`']) || {
+            let mark = words.split(' ').next().unwrap_or_default();
+            ["-", "*"].contains(&mark) || mark.strip_suffix('.').is_some_and(is_number)
+        };
+        if wrapped && !starts {
+            text.push(' ');
+            text.push_str(words);
+        } else {
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(line.trim_end());
+        }
+        wrapped = !words.is_empty() && !words.starts_with(['#', '`']);
+    }
+    text
+}
+
+fn is_number(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit())
 }

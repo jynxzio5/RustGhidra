@@ -84,6 +84,11 @@ jobs:
       - name: Package
         run: python scripts/package.py "$PACKAGE"
 
+      # Before the tests, which leave files in the engine's folder.
+      - name: Make the installer, install it and remove it again
+        if: runner.os == 'Windows'
+        run: python scripts/installer.py "$PACKAGE" --test
+
       # The next two steps use what people will download, with its own Java and nothing else.
       - name: Test the packaged engine
         env:
@@ -125,6 +130,7 @@ jobs:
           name: package-${{ matrix.name }}
           path: |
             dist/*.zip
+            dist/*-setup.exe
             dist/*.tar.gz
             dist/*.files.json
           compression-level: 0
@@ -155,7 +161,9 @@ jobs:
             printf '%s\n\n' "$CHANGES" | grep -v '^Co-Authored-By:' || true
             # The app shows what is above the line to those who update.
             printf -- '---\n\n'
-            echo 'Unpack the file for your system and start RustGhidra. Java is included.'
+            echo 'Windows: start the file that ends with `-setup.exe` to install RustGhidra, or unpack the `.zip`.'
+            echo 'Linux: unpack the `.tar.gz` and start `rustghidra`. Java is included.'
+            echo
             echo 'The app itself uses the files that end with `.files.json`, for updates.'
           } > ../notes.md
           gh release create "v$RUSTGHIDRA_VERSION" * --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \

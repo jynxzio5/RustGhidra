@@ -3,6 +3,7 @@
 //! The Java half lives in `bridge`. Every message is one line of JSON.
 
 mod install;
+mod projects;
 mod protocol;
 
 use std::{
@@ -23,6 +24,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 pub use install::Install;
+pub use projects::{own_project, own_projects};
 pub use protocol::*;
 
 #[derive(Debug, thiserror::Error)]

@@ -39,6 +39,7 @@ import ghidra.framework.model.*;
 import ghidra.framework.options.OptionType;
 import ghidra.framework.options.Options;
 import ghidra.framework.project.DefaultProjectManager;
+import ghidra.framework.store.LockException;
 import ghidra.program.model.address.*;
 import ghidra.program.database.ProgramDB;
 import ghidra.program.model.data.DataType;
@@ -231,7 +232,14 @@ class Session {
 
 	private JsonElement openProject(JsonObject p) throws Exception {
 		requireNoProject();
-		project = projectManager.openProject(locator(p), false, false);
+		ProjectLocator locator = locator(p);
+		try {
+			project = projectManager.openProject(locator, false, false);
+		}
+		catch (LockException e) {
+			throw new BridgeException("in_use", "The project " + locator.getName() +
+				" is in use. Close it in the other window or AI agent first.");
+		}
 		return projectFiles();
 	}
 
