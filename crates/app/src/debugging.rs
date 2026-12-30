@@ -610,6 +610,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn knows_how_a_program_starts() {
         let start = debugging().how_to_start().unwrap();
         assert_eq!(start.application, r"C:\Tools\a.exe");
