@@ -116,16 +116,21 @@ impl Folder {
     }
 
     /// Lets only one window at a time work in the update folder.
-    fn lock(&self) -> Result<File> {
+    pub(crate) fn lock(&self) -> Result<File> {
         let folder = self.update();
         if !folder.exists() {
             bail!("There is nothing to lock");
         }
         let file = File::create(folder.join(LOCK))?;
-        if file.try_lock().is_err() {
-            bail!("Another window is already working on an update");
+        // On Linux, a program that is being started has our open files for a moment, and with them
+        // a lock that we have already let go of.
+        for _ in 0..25 {
+            if file.try_lock().is_ok() {
+                return Ok(file);
+            }
+            thread::sleep(Duration::from_millis(20));
         }
-        Ok(file)
+        bail!("Another window is already working on an update")
     }
 
     /// Downloads a version, checks it and unpacks it. It is ready when this returns.

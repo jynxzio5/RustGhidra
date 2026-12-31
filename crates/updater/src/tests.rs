@@ -9,6 +9,7 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread,
+    time::Duration,
 };
 
 use flate2::{Compression, write::DeflateEncoder};
@@ -235,6 +236,26 @@ fn a_new_version_takes_the_place_of_the_old_one() {
         fs::read_to_string(folder.path.join("notes of mine.txt")).unwrap(),
         "keep"
     );
+    fs::remove_dir_all(room).unwrap();
+}
+
+#[test]
+fn only_one_window_works_on_an_update() {
+    let room = room("lock");
+    let folder = Folder {
+        path: room.join("app"),
+    };
+    fs::create_dir_all(folder.path.join("update")).unwrap();
+    let lock = folder.lock().unwrap();
+    let error = folder.lock().unwrap_err();
+    assert!(error.to_string().contains("Another window"), "{error}");
+    // The other one lets go of it a little later.
+    let other = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(100));
+        drop(lock);
+    });
+    drop(folder.lock().unwrap());
+    other.join().unwrap();
     fs::remove_dir_all(room).unwrap();
 }
 
